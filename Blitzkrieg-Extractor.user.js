@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.1.2
+// @version      0.1.3
 // @description  Extract readable page content and generate PDF through the local Android bridge.
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -39,11 +39,51 @@
 
   // src/bridge.ts
   var PORTS = Array.from({ length: 11 }, (_, index) => 47500 + index);
+  var memoryValues = /* @__PURE__ */ new Map();
+  function readValue(key, fallback) {
+    if (typeof GM_getValue === "function") return GM_getValue(key, fallback);
+    return memoryValues.has(key) ? memoryValues.get(key) : fallback;
+  }
+  function writeValue(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    memoryValues.set(key, value);
+  }
+  function fetchRequester(options) {
+    const controller = new AbortController();
+    const onload = options.onload;
+    const onerror = options.onerror;
+    const onabort = options.onabort;
+    void fetch(String(options.url), {
+      method: String(options.method || "GET"),
+      headers: options.headers,
+      body: options.data,
+      credentials: "omit",
+      cache: "no-store",
+      signal: controller.signal
+    }).then(async (response) => {
+      const responseHeaders = Array.from(response.headers.entries()).map(([key, value]) => `${key}: ${value}`).join("\r\n");
+      if (options.responseType === "arraybuffer") {
+        onload == null ? void 0 : onload({ status: response.status, responseText: "", response: await response.arrayBuffer(), responseHeaders });
+      } else {
+        const responseText = await response.text();
+        onload == null ? void 0 : onload({ status: response.status, responseText, response: responseText, responseHeaders });
+      }
+    }).catch((error) => {
+      if (controller.signal.aborted) onabort == null ? void 0 : onabort();
+      else onerror == null ? void 0 : onerror(error);
+    });
+    return { abort: () => controller.abort() };
+  }
   function requester() {
-    var _a;
-    const scope = globalThis;
-    if (typeof scope.GM_xmlhttpRequest === "function") return scope.GM_xmlhttpRequest;
-    if (typeof ((_a = scope.GM) == null ? void 0 : _a.xmlHttpRequest) === "function") return scope.GM.xmlHttpRequest.bind(scope.GM);
+    if (typeof GM_xmlhttpRequest === "function") return (options) => GM_xmlhttpRequest(options);
+    const modern = typeof GM !== "undefined" ? GM : void 0;
+    if (typeof (modern == null ? void 0 : modern.xmlHttpRequest) === "function") {
+      return (options) => modern.xmlHttpRequest(options);
+    }
+    if (typeof fetch === "function") return fetchRequester;
     throw new Error("BRIDGE_API_UNAVAILABLE");
   }
   function rawRequest(options) {
@@ -115,12 +155,12 @@
   async function findBridge() {
     var _a;
     requester();
-    const cached = Number(GM_getValue("bridgePort", 0));
+    const cached = Number(readValue("bridgePort", 0));
     if (cached >= 47500 && cached <= 47510 && await healthy(cached)) return cached;
     const candidates = PORTS.filter((port) => port !== cached);
     const results = await Promise.all(candidates.map(async (port) => await healthy(port) ? port : null));
     const found = (_a = results.find((port) => port !== null)) != null ? _a : null;
-    if (found !== null) GM_setValue("bridgePort", found);
+    if (found !== null) writeValue("bridgePort", found);
     return found;
   }
 
@@ -313,7 +353,7 @@
         const image = element;
         const source = imageSource(image);
         if (!source) {
-          warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u5360\u4F4D\u56FE\u7247");
+          warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u56FE\u7247");
           continue;
         }
         let url = source;
@@ -368,7 +408,6 @@
     return !source || source === "about:blank" || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(source);
   }
   function bestSrcset2(value) {
-    if (!value) return "";
     let best = "";
     let bestDensity = -1;
     for (const item of value.split(",")) {
@@ -510,12 +549,12 @@
   var IMAGE_BUDGET_MS = 9e4;
   var TOTAL_BUDGET_MS = 8 * 6e4;
   function token() {
-    let value = GM_getValue("token", "");
+    let value = readValue("token", "");
     if (!(value.length >= 32 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value))) {
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
       value = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-      GM_setValue("token", value);
+      writeValue("token", value);
     }
     return value;
   }
@@ -541,8 +580,8 @@
           alert("\u4EE4\u724C\u683C\u5F0F\u65E0\u6548");
           return;
         }
-        GM_setValue("token", entered);
-        GM_setValue("bridgePort", 0);
+        writeValue("token", entered);
+        writeValue("bridgePort", 0);
         alert("\u4EE4\u724C\u5DF2\u4FDD\u5B58");
       });
     }
