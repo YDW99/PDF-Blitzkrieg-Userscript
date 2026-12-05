@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.1.3
-// @description  Extract readable page content and generate PDF through the local Android bridge.
+// @version      0.1.4
+// @description  Preserve web layout or extract readable articles, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_notification
@@ -353,7 +353,7 @@
         const image = element;
         const source = imageSource(image);
         if (!source) {
-          warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u56FE\u7247");
+          warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u5360\u4F4D\u56FE\u7247");
           continue;
         }
         let url = source;
@@ -378,7 +378,7 @@
       contract: {
         contract: "pdf-blitzkrieg/page-content",
         version: 1,
-        meta: { title: title.slice(0, 300), sourceUrl, createdAt: (/* @__PURE__ */ new Date()).toISOString() },
+        meta: { title: title.slice(0, 300), sourceUrl, createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "article" },
         pages: [{ blocks }],
         resources: {}
       },
@@ -408,6 +408,7 @@
     return !source || source === "about:blank" || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(source);
   }
   function bestSrcset2(value) {
+    if (!value) return "";
     let best = "";
     let bestDensity = -1;
     for (const item of value.split(",")) {
@@ -541,13 +542,415 @@
     }
   }
 
+  // src/visual.ts
+  var PDF_CONTENT_RATIO = 746 / 499;
+  var MAX_VISUAL_PAGES = 200;
+  var MAX_INLINE_RESOURCES = 1500;
+  var MAX_INLINE_RESOURCE_CHARS = 44 * 1024 * 1024;
+  var MAX_TOTAL_IMAGE_CHARS = 44 * 1024 * 1024;
+  var XHTML_NS = "http://www.w3.org/1999/xhtml";
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var TRANSPARENT_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL9WQAAAABJRU5ErkJggg==";
+  var OWN_UI = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  function planVisualSlices(width, height, boundaries, maxPages = MAX_VISUAL_PAGES) {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 16 || height < 1) throw new Error("EMPTY_PAGE");
+    const numericLimit = Number.isFinite(maxPages) ? Math.floor(maxPages) : MAX_VISUAL_PAGES;
+    const limit = Math.max(1, Math.min(MAX_VISUAL_PAGES, numericLimit));
+    const idealHeight = width * PDF_CONTENT_RATIO;
+    const sorted = Array.from(new Set(boundaries.filter((value) => Number.isFinite(value) && value > 0 && value < height).map((value) => Math.round(value)))).sort((a, b) => a - b);
+    const slices = [];
+    let top = 0;
+    let cursor = 0;
+    while (top < height - 1 && slices.length < limit) {
+      const remaining = height - top;
+      let end = height;
+      if (remaining > idealHeight * 1.08) {
+        const ideal = top + idealHeight;
+        const minimum = top + idealHeight * 0.55;
+        while (cursor < sorted.length && sorted[cursor] <= top + 1) cursor++;
+        let best = null;
+        let bestDistance = Number.POSITIVE_INFINITY;
+        for (let index = cursor; index < sorted.length && sorted[index] <= ideal; index++) {
+          const candidate = sorted[index];
+          if (candidate < minimum || height - candidate < 8) continue;
+          const distance = ideal - candidate;
+          if (distance < bestDistance) {
+            best = candidate;
+            bestDistance = distance;
+          }
+        }
+        end = best != null ? best : ideal;
+        if (height - end < 8) end = height;
+      }
+      if (end > top) slices.push({ top, height: end - top });
+      top = end;
+    }
+    return { slices, truncated: top < height - 1 };
+  }
+  function checkpoint(options) {
+    var _a;
+    if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+  }
+  function boundariesOf(document2, width) {
+    const view = document2.defaultView;
+    if (!view || !document2.body) return [];
+    const scrollY = view.scrollY || 0;
+    const result = [];
+    const maximumElementHeight = width * PDF_CONTENT_RATIO * 1.1;
+    for (const element of Array.from(document2.body.querySelectorAll("*"))) {
+      if (element.matches(OWN_UI) || element.closest(OWN_UI)) continue;
+      if (/^(IMG|PICTURE|VIDEO|CANVAS|SVG|H[1-6]|P|SPAN|SMALL|TIME|STRONG|EM|B|I)$/.test(element.tagName)) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.width < width * 0.25 || rect.height < 6 || rect.height > maximumElementHeight) continue;
+      const style = view.getComputedStyle(element);
+      if (style.display === "none" || style.display === "inline" || style.visibility !== "visible" || style.position === "fixed") continue;
+      result.push(rect.bottom + scrollY);
+    }
+    return result;
+  }
+  function cssText(style) {
+    const declarations = [];
+    for (let index = 0; index < style.length; index++) {
+      const property = style.item(index);
+      if (!property || /^(animation|transition|scroll-behavior|caret-color)/.test(property)) continue;
+      const value = style.getPropertyValue(property);
+      if (value) declarations.push(`${property}:${value}`);
+    }
+    declarations.push("animation:none", "transition:none", "content-visibility:visible", "caret-color:transparent", "overflow-anchor:none");
+    return declarations.join(";");
+  }
+  function pseudoText(content) {
+    if (!content || content === "none" || content === "normal" || content.includes("url(")) return null;
+    const quote = content[0];
+    if ((quote === '"' || quote === "'") && content.endsWith(quote)) return content.slice(1, -1);
+    return null;
+  }
+  function cloneVisual(document2, width, height, options) {
+    const view = document2.defaultView;
+    if (!view || !document2.body) throw new Error("EMPTY_PAGE");
+    const resources = /* @__PURE__ */ new Map();
+    let resourceCount = 0;
+    const tokenFor = (url) => {
+      if (resourceCount >= MAX_INLINE_RESOURCES) throw new Error("TOO_LARGE");
+      const token2 = `data:application/x-pdf-blitzkrieg,${resourceCount++}`;
+      resources.set(token2, url);
+      return token2;
+    };
+    const absoluteUrl = (raw) => raw.startsWith("data:") ? raw : new URL(raw, document2.baseURI).href;
+    const replaceUrls = (css) => css.replace(/url\(\s*(["']?)(.*?)\1\s*\)/gi, (match, _quote, raw) => {
+      if (!raw || raw.startsWith("#")) return match;
+      try {
+        return `url("${tokenFor(absoluteUrl(raw))}")`;
+      } catch (e) {
+        return "none";
+      }
+    });
+    const applyStyle = (source, target, pseudo) => {
+      const computed = view.getComputedStyle(source, pseudo || null);
+      if (computed.display === "none") {
+        target.setAttribute("style", "display:none");
+        return;
+      }
+      let css = replaceUrls(cssText(computed));
+      if (computed.position === "fixed" || computed.position === "sticky") {
+        const rect = source.getBoundingClientRect();
+        css += `;position:absolute;left:${rect.left + view.scrollX}px;top:${rect.top + view.scrollY}px;right:auto;bottom:auto`;
+      }
+      target.setAttribute("style", css);
+    };
+    const cloneNode = (source) => {
+      checkpoint(options);
+      if (source.nodeType === view.Node.TEXT_NODE) return document2.createTextNode(source.textContent || "");
+      if (source.nodeType !== view.Node.ELEMENT_NODE) return null;
+      const element = source;
+      const tag = element.tagName.toLowerCase();
+      if (["script", "style", "noscript", "link", "meta", "base", "iframe", "object", "embed", "source"].includes(tag)) return null;
+      if (element.matches(OWN_UI) || element.closest(OWN_UI) || element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true") return null;
+      let target;
+      if (tag === "canvas") {
+        target = document2.createElementNS(XHTML_NS, "img");
+        try {
+          target.setAttribute("src", element.toDataURL("image/png"));
+        } catch (e) {
+          target.setAttribute("src", TRANSPARENT_PIXEL);
+        }
+      } else if (tag === "video") {
+        target = document2.createElementNS(XHTML_NS, "img");
+        const poster = element.poster;
+        if (poster) {
+          try {
+            target.setAttribute("src", tokenFor(absoluteUrl(poster)));
+          } catch (e) {
+            target.setAttribute("src", TRANSPARENT_PIXEL);
+          }
+        } else target.setAttribute("src", TRANSPARENT_PIXEL);
+      } else {
+        const namespace = element.namespaceURI || XHTML_NS;
+        target = document2.createElementNS(namespace, namespace === SVG_NS ? element.localName : tag);
+        for (let index = 0; index < element.attributes.length; index++) {
+          const attribute = element.attributes[index];
+          if (/^on/i.test(attribute.name) || ["srcdoc", "nonce", "integrity", "srcset"].includes(attribute.name)) continue;
+          if (tag === "img" && attribute.name === "src" || tag === "image" && namespace === SVG_NS && ["href", "xlink:href"].includes(attribute.name)) continue;
+          target.setAttribute(attribute.name, attribute.value);
+        }
+      }
+      applyStyle(element, target);
+      if (tag === "img") {
+        const image = element;
+        const sourceUrl = imageSource(image);
+        target.removeAttribute("srcset");
+        if (sourceUrl) {
+          try {
+            target.setAttribute("src", tokenFor(absoluteUrl(sourceUrl)));
+          } catch (e) {
+            target.setAttribute("src", TRANSPARENT_PIXEL);
+          }
+        } else target.setAttribute("src", TRANSPARENT_PIXEL);
+        if (!target.hasAttribute("alt")) target.setAttribute("alt", image.alt || "");
+      }
+      if (tag === "image" && element.namespaceURI === SVG_NS) {
+        for (const name of ["href", "xlink:href"]) {
+          const raw = element.getAttribute(name) || "";
+          if (!raw || raw.startsWith("#")) continue;
+          try {
+            target.setAttribute(name, tokenFor(absoluteUrl(raw)));
+          } catch (e) {
+            target.removeAttribute(name);
+          }
+        }
+      }
+      if (tag === "use") {
+        for (const name of ["href", "xlink:href"]) {
+          const raw = target.getAttribute(name) || "";
+          if (raw && !raw.startsWith("#")) target.removeAttribute(name);
+        }
+      }
+      if (tag === "input") {
+        const input = element;
+        target.setAttribute("value", input.value);
+        if (input.checked) target.setAttribute("checked", "checked");
+        else target.removeAttribute("checked");
+      }
+      if (tag === "textarea") target.textContent = element.value;
+      if (tag === "option") {
+        if (element.selected) target.setAttribute("selected", "selected");
+        else target.removeAttribute("selected");
+      }
+      const before = (() => {
+        const style = view.getComputedStyle(element, "::before");
+        const text = pseudoText(style.content);
+        if (text === null || style.display === "none") return null;
+        const span = document2.createElementNS(XHTML_NS, "span");
+        span.textContent = text;
+        applyStyle(element, span, "::before");
+        return span;
+      })();
+      if (before) target.append(before);
+      for (const child of Array.from(element.childNodes)) {
+        const cloned = cloneNode(child);
+        if (cloned) target.append(cloned);
+      }
+      const afterStyle = view.getComputedStyle(element, "::after");
+      const afterText = pseudoText(afterStyle.content);
+      if (afterText !== null && afterStyle.display !== "none") {
+        const after = document2.createElementNS(XHTML_NS, "span");
+        after.textContent = afterText;
+        applyStyle(element, after, "::after");
+        target.append(after);
+      }
+      return target;
+    };
+    const body = cloneNode(document2.body);
+    if (!body) throw new Error("EMPTY_PAGE");
+    const wrapper = document2.createElementNS(XHTML_NS, "div");
+    const bodyBackground = view.getComputedStyle(document2.body).backgroundColor;
+    const htmlBackground = view.getComputedStyle(document2.documentElement).backgroundColor;
+    const background = bodyBackground && bodyBackground !== "transparent" && bodyBackground !== "rgba(0, 0, 0, 0)" ? bodyBackground : htmlBackground;
+    wrapper.setAttribute("style", `box-sizing:border-box;width:${width}px;min-height:${height}px;margin:0;padding:0;background-color:${background || "#fff"}`);
+    wrapper.append(body);
+    return { clone: wrapper, resources };
+  }
+  async function inlineResources(clone, options, warnings) {
+    const entries = Array.from(clone.resources.entries());
+    const cache = /* @__PURE__ */ new Map();
+    let cursor = 0;
+    let completed = 0;
+    let failures = 0;
+    let totalCharacters = 0;
+    const fetchOne = (url) => {
+      const cached = cache.get(url);
+      if (cached) return cached;
+      const promise = imageResource({ ref: "img://visual-source", url, widthHint: 800 }).then((resource) => `data:${resource.mime};base64,${resource.data}`).catch((error) => {
+        if (error instanceof Error && error.message === "CANCELLED") throw error;
+        failures++;
+        return TRANSPARENT_PIXEL;
+      });
+      cache.set(url, promise);
+      return promise;
+    };
+    const replacements = /* @__PURE__ */ new Map();
+    const worker = async () => {
+      var _a;
+      while (cursor < entries.length) {
+        checkpoint(options);
+        const index = cursor++;
+        const [token2, url] = entries[index];
+        const data = await fetchOne(url);
+        checkpoint(options);
+        replacements.set(token2, data);
+        totalCharacters += data.length;
+        if (totalCharacters > MAX_INLINE_RESOURCE_CHARS) throw new Error("TOO_LARGE");
+        completed++;
+        (_a = options.onProgress) == null ? void 0 : _a.call(options, completed, entries.length, "resources");
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, entries.length) }, worker));
+    if (failures) warnings.push(`${failures} \u4E2A\u89C6\u89C9\u8D44\u6E90\u5730\u5740\u4E0D\u53EF\u7528\uFF0C\u5DF2\u4FDD\u7559\u5176\u5E03\u5C40\u4F4D\u7F6E`);
+    let xml = new XMLSerializer().serializeToString(clone.clone);
+    for (const [token2, data] of replacements) xml = xml.split(token2).join(data);
+    clone.resources.clear();
+    clone.xml = xml;
+  }
+  function loadImage(document2, url) {
+    return new Promise((resolve, reject) => {
+      var _a;
+      const ImageConstructor = (_a = document2.defaultView) == null ? void 0 : _a.Image;
+      if (!ImageConstructor) {
+        reject(new Error("VISUAL_RENDER_FAILED"));
+        return;
+      }
+      const image = new ImageConstructor();
+      let settled = false;
+      const timer = setTimeout(() => finish(new Error("VISUAL_RENDER_FAILED")), 2e4);
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        image.onload = null;
+        image.onerror = null;
+        if (error) reject(error);
+        else resolve(image);
+      };
+      image.onload = () => finish();
+      image.onerror = () => finish(new Error("VISUAL_RENDER_FAILED"));
+      image.src = url;
+    });
+  }
+  async function renderSlice(document2, xml, width, totalHeight, slice, scale) {
+    const output = document2.createElement("canvas");
+    output.width = Math.max(1, Math.floor(width * scale));
+    output.height = Math.max(1, Math.floor(slice.height * scale));
+    const context = output.getContext("2d", { alpha: false });
+    if (!context) throw new Error("VISUAL_RENDER_FAILED");
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, output.width, output.height);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${output.width}" height="${output.height}" viewBox="0 ${slice.top} ${width} ${slice.height}"><foreignObject x="0" y="0" width="${width}" height="${totalHeight}">${xml}</foreignObject></svg>`;
+    const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    const image = await loadImage(document2, url);
+    context.drawImage(image, 0, 0, output.width, output.height);
+    return output;
+  }
+  function encodedJpeg(canvas) {
+    let data = "";
+    for (const quality of [0.92, 0.84, 0.76, 0.66, 0.56]) {
+      data = canvas.toDataURL("image/jpeg", quality).split(",", 2)[1] || "";
+      if (data && data.length * 3 / 4 <= 5 * 1024 * 1024) return { mime: "image/jpeg", data };
+    }
+    throw new Error("TOO_LARGE");
+  }
+  function mostlyBlank(document2, canvas) {
+    const sample = document2.createElement("canvas");
+    sample.width = 96;
+    sample.height = 96;
+    const context = sample.getContext("2d", { alpha: false });
+    if (!context) return true;
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, sample.width, sample.height);
+    context.drawImage(canvas, 0, 0, sample.width, sample.height);
+    const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+    let nonWhite = 0;
+    let samples = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      samples++;
+      if (pixels[index] < 245 || pixels[index + 1] < 245 || pixels[index + 2] < 245) nonWhite++;
+    }
+    const blank = samples > 0 && nonWhite / samples < 1e-3;
+    sample.width = 1;
+    sample.height = 1;
+    return blank;
+  }
+  async function captureVisualDocument(document2, options = {}) {
+    var _a, _b;
+    const view = document2.defaultView;
+    if (!view || !document2.body) throw new Error("EMPTY_PAGE");
+    const width = Math.ceil(Math.max(document2.documentElement.scrollWidth, document2.body.scrollWidth, view.innerWidth));
+    const height = Math.ceil(Math.max(document2.documentElement.scrollHeight, document2.body.scrollHeight));
+    if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
+    if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
+    checkpoint(options);
+    const plan = planVisualSlices(width, height, boundariesOf(document2, width), options.maxPages);
+    if (!plan.slices.length) throw new Error("EMPTY_PAGE");
+    const warnings = [];
+    if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u89C6\u89C9\u5FEB\u7167\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
+    const cloned = cloneVisual(document2, width, height, options);
+    await inlineResources(cloned, options, warnings);
+    if (!cloned.xml) throw new Error("VISUAL_RENDER_FAILED");
+    const maxSliceHeight = Math.max(...plan.slices.map((slice) => slice.height));
+    const scaleLimit = Math.min(
+      2,
+      4096 / width,
+      8192 / maxSliceHeight,
+      Math.sqrt(16e6 / (width * maxSliceHeight))
+    );
+    const desiredScale = Math.max(0.75, Math.min(view.devicePixelRatio || 1, 2));
+    const scale = Math.min(desiredScale, scaleLimit);
+    if (!Number.isFinite(scale) || scale < 0.75) throw new Error("TOO_LARGE");
+    const pages = [];
+    const resources = {};
+    let totalCharacters = 0;
+    let nonBlank = 0;
+    for (let index = 0; index < plan.slices.length; index++) {
+      checkpoint(options);
+      const canvas = await renderSlice(document2, cloned.xml, width, height, plan.slices[index], scale);
+      try {
+        checkpoint(options);
+        if (!mostlyBlank(document2, canvas)) nonBlank++;
+        const resource = encodedJpeg(canvas);
+        totalCharacters += resource.data.length;
+        if (totalCharacters > MAX_TOTAL_IMAGE_CHARS) throw new Error("TOO_LARGE");
+        const ref = `img://visual-${index}`;
+        resources[ref] = resource;
+        pages.push({ blocks: [{ type: "image", ref, widthHint: 499 }] });
+        (_a = options.onProgress) == null ? void 0 : _a.call(options, index + 1, plan.slices.length, "pages");
+      } finally {
+        canvas.width = 1;
+        canvas.height = 1;
+      }
+    }
+    if (!nonBlank && (document2.body.textContent || "").trim()) throw new Error("VISUAL_RENDER_FAILED");
+    return {
+      contract: {
+        contract: "pdf-blitzkrieg/page-content",
+        version: 1,
+        meta: { title: document2.title.trim().slice(0, 300) || "Untitled", sourceUrl: ((_b = document2.location) == null ? void 0 : _b.href) || "", createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "visual" },
+        pages,
+        resources
+      },
+      images: [],
+      warnings
+    };
+  }
+
   // src/main.ts
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
   var IMAGE_CONCURRENCY = 4;
-  var PAGE_BUDGET_MS = 3e4;
+  var PAGE_BUDGET_MS = 18e4;
   var IMAGE_BUDGET_MS = 9e4;
   var TOTAL_BUDGET_MS = 8 * 6e4;
+  function layoutMode() {
+    return readValue("layoutMode", "visual") === "article" ? "article" : "visual";
+  }
   function token() {
     let value = readValue("token", "");
     if (!(value.length >= 32 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value))) {
@@ -583,6 +986,14 @@
         writeValue("token", entered);
         writeValue("bridgePort", 0);
         alert("\u4EE4\u724C\u5DF2\u4FDD\u5B58");
+      });
+      GM_registerMenuCommand("\u4F7F\u7528\u539F\u7248\u7F51\u9875\u5E03\u5C40\uFF08\u9ED8\u8BA4\uFF09", () => {
+        writeValue("layoutMode", "visual");
+        alert("\u5DF2\u9009\u62E9\u539F\u7248\u7F51\u9875\u5E03\u5C40\uFF1A\u4FDD\u7559\u680F\u76EE\u3001\u5361\u7247\u3001\u56FE\u7247\u548C\u76F8\u5BF9\u4F4D\u7F6E");
+      });
+      GM_registerMenuCommand("\u4F7F\u7528\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", () => {
+        writeValue("layoutMode", "article");
+        alert("\u5DF2\u9009\u62E9\u6B63\u6587\u91CD\u6392\uFF1A\u9002\u5408\u6587\u7AE0\u9605\u8BFB\uFF0C\u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40");
       });
     }
     if (!document.getElementById(STYLE_ID)) {
@@ -660,17 +1071,46 @@
     async loadContract() {
       this.status("\u7B49\u5F85\u9875\u9762\u4E0E\u56FE\u7247\u5C31\u7EEA\u2026");
       let timer;
+      let pageTimedOut = false;
+      const shouldCancel = () => this.cancelRequested || pageTimedOut;
       try {
         return await Promise.race([
           (async () => {
-            await preparePage(document, { shouldCancel: () => this.cancelRequested });
+            await preparePage(document, { shouldCancel });
             this.checkpoint();
-            const extracted = extractDocument(document);
-            if (extracted.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
-            return extracted;
+            if (layoutMode() === "article") {
+              this.status("\u6B63\u5728\u91CD\u6392\u6B63\u6587\u2026");
+              const extracted = extractDocument(document);
+              if (extracted.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
+              return extracted;
+            }
+            this.status("\u6B63\u5728\u4FDD\u7559\u7F51\u9875\u89C6\u89C9\u5E03\u5C40\u2026");
+            try {
+              const visual = await captureVisualDocument(document, {
+                shouldCancel,
+                onProgress: (completed, total, phase) => {
+                  if (!this.running) return;
+                  this.status(phase === "resources" ? `\u5185\u8054\u89C6\u89C9\u8D44\u6E90 ${completed}/${total}\u2026` : `\u6E32\u67D3\u7F51\u9875\u5207\u7247 ${completed}/${total}\u2026`);
+                }
+              });
+              if (!visual.contract.pages.length) throw new Error("EMPTY_PAGE");
+              return visual;
+            } catch (error) {
+              const code = error instanceof Error ? error.message : "VISUAL_RENDER_FAILED";
+              if (code === "CANCELLED" || code === "PAGE_TIMEOUT") throw error;
+              console.warn("PDF Blitzkrieg visual capture failed; using article fallback", error);
+              this.status("\u89C6\u89C9\u5FEB\u7167\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026");
+              const fallback = extractDocument(document);
+              fallback.warnings.unshift(`\u539F\u7248\u7F51\u9875\u5E03\u5C40\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40`);
+              if (fallback.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
+              return fallback;
+            }
           })(),
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("PAGE_TIMEOUT")), PAGE_BUDGET_MS);
+            timer = setTimeout(() => {
+              pageTimedOut = true;
+              reject(new Error("PAGE_TIMEOUT"));
+            }, PAGE_BUDGET_MS);
           })
         ]);
       } finally {
@@ -695,7 +1135,9 @@
           } catch (error) {
             if (error instanceof Error && error.message === "CANCELLED") throw error;
             extracted.warnings.push(`\u5DF2\u8DF3\u8FC7\u56FE\u7247 ${image.ref}`);
-            extracted.contract.pages[0].blocks = extracted.contract.pages[0].blocks.filter((block) => block.ref !== image.ref);
+            for (const page of extracted.contract.pages) {
+              page.blocks = page.blocks.filter((block) => block.ref !== image.ref);
+            }
           } finally {
             completed++;
           }
@@ -782,7 +1224,8 @@
       const failedPages = Number(result.failedPages || 0);
       const warningCount = Number(((_a = result.warnings) == null ? void 0 : _a.length) || 0) + extracted.warnings.length + failedPages;
       this.button.style.background = warningCount ? "#a15c00" : "#18794e";
-      this.status(warningCount ? `\u5DF2\u751F\u6210\uFF0C\u542B ${warningCount} \u6761\u8B66\u544A` : `PDF \u5DF2\u751F\u6210 \xB7 ${result.pages || 0} \u9875`);
+      const layoutLabel = extracted.contract.meta.layout === "visual" ? "\u539F\u7248\u5E03\u5C40" : "\u6B63\u6587\u91CD\u6392";
+      this.status(warningCount ? `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${warningCount} \u6761\u8B66\u544A` : `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${result.pages || 0} \u9875`);
       if (extracted.warnings.length) console.warn("PDF Blitzkrieg", extracted.warnings);
       if ((_b = result.warnings) == null ? void 0 : _b.length) console.warn("PDF Blitzkrieg", result.warnings);
     }
@@ -847,11 +1290,11 @@
         case "TIMEOUT":
           return "\u751F\u6210\u8D85\u65F6\uFF0C\u5DF2\u53D6\u6D88\u5E76\u6E05\u7406";
         case "PAGE_TIMEOUT":
-          return "\u9875\u9762\u5C55\u5F00\u8D85\u65F6\uFF0C\u8BF7\u51CF\u5C11\u5185\u5BB9\u540E\u91CD\u8BD5";
+          return "\u9875\u9762\u5C55\u5F00\u6216\u89C6\u89C9\u5FEB\u7167\u8D85\u65F6\uFF0C\u8BF7\u51CF\u5C11\u5185\u5BB9\u540E\u91CD\u8BD5";
         case "IMAGE_TIMEOUT":
           return "\u56FE\u7247\u5904\u7406\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5";
         case "EMPTY_PAGE":
-          return "\u672A\u8BC6\u522B\u5230\u6B63\u6587\uFF0C\u8BF7\u5C55\u5F00\u5185\u5BB9\u540E\u91CD\u8BD5";
+          return "\u672A\u8BFB\u53D6\u5230\u53EF\u751F\u6210\u5185\u5BB9\uFF0C\u8BF7\u5C55\u5F00\u9875\u9762\u540E\u91CD\u8BD5";
         case "NO_BRIDGE":
           return "\u4ECD\u672A\u8FDE\u63A5\u672C\u5730\u6865\uFF1A\u8BF7\u6253\u5F00 App \u5E76\u4FDD\u6301\u540C\u673A\u6D4F\u89C8\u5668";
         case "TOKEN_MISMATCH":
