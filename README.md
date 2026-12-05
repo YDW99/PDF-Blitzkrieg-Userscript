@@ -7,8 +7,9 @@ PDF Blitzkrieg v0.1.4 油猴脚本的公开安装分发仓库。本仓库只发�
 1. 删除此前以“普通用户脚本”方式添加的旧版 PDF Blitzkrieg Extractor，或在脚本管理器中确认可以更新现有脚本。
 2. 在 X 浏览器地址栏打开下面的完整脚本 URL：
 
-   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@main/Blitzkrieg-Extractor.user.js
+   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@69b9fe0532e2d7b1b27191d39670082d4b8a4b6f/Blitzkrieg-Extractor.user.js
 
+   这是已逐字节核验的固定提交地址；`@main` CDN 可能因缓存继续返回旧版，不作为本次安装入口。
 3. 当浏览器提示“发现油猴脚本”时选择安装或更新。
 4. 进入“设置 → 用户脚本”，确认 PDF Blitzkrieg Extractor 已启用，且版本为 0.1.4。
 5. 同时安装 PDF Blitzkrieg App v0.1.4。打开 App，再刷新目标网页并点击“生成 PDF”。
@@ -29,9 +30,9 @@ PDF Blitzkrieg v0.1.4 油猴脚本的公开安装分发仓库。本仓库只发�
 
 ## 备用原始地址
 
-https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/main/Blitzkrieg-Extractor.user.js
+https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/69b9fe0532e2d7b1b27191d39670082d4b8a4b6f/Blitzkrieg-Extractor.user.js
 
-部分网络可能无法直接访问 GitHub Raw，优先使用上面的 CDN 地址。
+部分网络可能无法直接访问 GitHub Raw，优先使用上面的固定提交 CDN 地址。
 
 ## 文件校验
 
@@ -39,6 +40,7 @@ https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/main/Blitzkrie
 - 文件大小：60,053 字节
 - SHA-256：`319c5634889861e6a4b9ec5ddb03df154c9d7654557057989fd07a31c02259b2`
 - Git blob：`f10df4dbe778e670f36fe994e439528738b8bcc8`
+- 固定提交：`69b9fe0532e2d7b1b27191d39670082d4b8a4b6f`
 
 ## 验证边界
 
