@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.1.5
-// @description  Preserve web layout or extract readable articles, then generate PDF through the local Android bridge.
+// @version      0.2.0
+// @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_notification
@@ -147,7 +147,7 @@
   async function healthy(port) {
     try {
       const result = await jsonRequest(port, "GET", "/v1/health", "", void 0, 700);
-      return result.status === 200 && result.body.ok === true && Array.isArray(result.body.contractVersions) && result.body.contractVersions.includes(1);
+      return result.status === 200 && result.body.ok === true && Array.isArray(result.body.contractVersions) && result.body.contractVersions.includes(1) && result.body.contractVersions.includes(2);
     } catch (e) {
       return false;
     }
@@ -257,20 +257,27 @@
     return !source || source === "about:blank" || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(source);
   }
   function imageSource(image) {
-    const candidates = [
+    var _a;
+    const lazy = [
       image.getAttribute("data-original"),
       image.getAttribute("data-lazy-src"),
       image.getAttribute("data-src"),
       image.getAttribute("data-url"),
       image.getAttribute("data-fullsrc"),
       image.getAttribute("data-large_image"),
-      image.getAttribute("data-actualsrc"),
+      image.getAttribute("data-actualsrc")
+    ];
+    const loadedCandidate = image.currentSrc || image.getAttribute("src") || "";
+    const loaded = image.complete && image.naturalWidth > 0 && !(loadedCandidate.startsWith("data:") && lazy.some((value) => value && !placeholder(value))) ? loadedCandidate : "";
+    const candidates = [
+      loaded,
+      ...lazy,
       image.currentSrc,
       bestSrcset(image.getAttribute("srcset")),
       bestSrcset(image.getAttribute("data-srcset")),
       image.getAttribute("src")
     ];
-    return candidates.find((candidate) => Boolean(candidate && !placeholder(candidate))) || "";
+    return ((_a = candidates.find((candidate) => Boolean((candidate == null ? void 0 : candidate.trim()) && !placeholder(candidate.trim())))) == null ? void 0 : _a.trim()) || "";
   }
   function base64(bytes) {
     let binary = "";
@@ -283,40 +290,68 @@
     if (bytes.length >= 8 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71) return "image/png";
     if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "image/jpeg";
     if (bytes.length >= 12 && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" && String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP") return "image/webp";
+    if (bytes.length >= 12 && String.fromCharCode(...bytes.subarray(4, 8)) === "ftyp") {
+      const brand = String.fromCharCode(...bytes.subarray(8, 12));
+      if (brand === "avif" || brand === "avis") return "image/avif";
+    }
     return declared.split(";", 1)[0].toLowerCase();
   }
-  function validateImage(bytes, declared) {
+  function validateImage(bytes, declared, allowBrowserFormats = false) {
     if (bytes.length === 0) throw new Error("EMPTY_IMAGE");
     if (bytes.length > 5 * 1024 * 1024) throw new Error("IMAGE_TOO_LARGE");
     const mime = mimeOf(bytes, declared);
-    if (!["image/png", "image/jpeg", "image/webp"].includes(mime)) throw new Error("UNSUPPORTED_IMAGE");
+    const supported = ["image/png", "image/jpeg", "image/webp"];
+    if (allowBrowserFormats) supported.push("image/avif");
+    if (!supported.includes(mime)) throw new Error("UNSUPPORTED_IMAGE");
     return { mime, data: base64(bytes) };
   }
-  async function imageResource(image) {
+  async function imageResource(image, options = {}) {
     var _a, _b;
     if (image.url.startsWith("data:")) {
       const match = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(image.url);
       if (!match) throw new Error("INVALID_IMAGE");
-      let bytes2;
+      let bytes;
       if (match[2]) {
         const binary = atob(match[3]);
-        bytes2 = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-      } else bytes2 = new TextEncoder().encode(decodeURIComponent(match[3]));
-      return validateImage(bytes2, match[1] || "");
+        bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      } else bytes = new TextEncoder().encode(decodeURIComponent(match[3]));
+      return validateImage(bytes, match[1] || "", options.allowBrowserFormats === true);
     }
     if (!/^https?:\/\//i.test(image.url)) throw new Error("UNSUPPORTED_IMAGE_URL");
-    const response = await rawRequest({ method: "GET", url: image.url, responseType: "arraybuffer", timeout: 2e4 });
-    if (response.status < 200 || response.status >= 300) throw new Error(`IMAGE_HTTP_${response.status}`);
-    let bytes;
-    if (response.response instanceof ArrayBuffer) bytes = new Uint8Array(response.response);
-    else if (response.response instanceof Blob) bytes = new Uint8Array(await response.response.arrayBuffer());
-    else {
-      const text = response.responseText || "";
-      bytes = Uint8Array.from(text, (character) => character.charCodeAt(0) & 255);
+    let lastError = new Error("NETWORK");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await rawRequest({
+          method: "GET",
+          url: image.url,
+          responseType: "arraybuffer",
+          timeout: 1e4 + attempt * 2e3,
+          headers: { Accept: options.allowBrowserFormats ? "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8" : "image/webp,image/png,image/jpeg,*/*;q=0.8" }
+        });
+        if (response.status < 200 || response.status >= 300) throw new Error(`IMAGE_HTTP_${response.status}`);
+        const body = response.response;
+        let bytes;
+        if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+        else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        else if (typeof Blob !== "undefined" && body instanceof Blob) bytes = new Uint8Array(await body.arrayBuffer());
+        else if (body && typeof body.arrayBuffer === "function") {
+          bytes = new Uint8Array(await body.arrayBuffer());
+        } else {
+          const text = response.responseText || (typeof body === "string" ? body : "");
+          bytes = Uint8Array.from(text, (character) => character.charCodeAt(0) & 255);
+        }
+        const headers = String(response.responseHeaders || "");
+        const declared = ((_b = (_a = /content-type:\s*([^\r\n]+)/i.exec(headers)) == null ? void 0 : _a[1]) == null ? void 0 : _b.trim()) || "";
+        return validateImage(bytes, declared, options.allowBrowserFormats === true);
+      } catch (error) {
+        lastError = error;
+        const code = error instanceof Error ? error.message : "NETWORK";
+        const retryable = code === "NETWORK" || code === "TIMEOUT" || code === "IMAGE_HTTP_429" || /^IMAGE_HTTP_5\d\d$/.test(code);
+        if (!retryable || attempt === 1) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
     }
-    const headers = String(response.responseHeaders || "");
-    const declared = ((_b = (_a = /content-type:\s*([^\r\n]+)/i.exec(headers)) == null ? void 0 : _a[1]) == null ? void 0 : _b.trim()) || "";
-    return validateImage(bytes, declared);
+    throw lastError;
   }
   function extractDocument(document2, sourceUrl = ((_a) => (_a = document2.location) == null ? void 0 : _a.href)() || "") {
     var _a2, _b, _c, _d;
@@ -429,7 +464,7 @@
       const lazySrcset = image.getAttribute("data-srcset");
       if (lazySrcset && !image.getAttribute("srcset")) image.srcset = lazySrcset;
       const current = image.currentSrc || image.getAttribute("src") || "";
-      if (!placeholder2(current) && image.complete) continue;
+      if (!placeholder2(current) && image.complete && image.naturalWidth > 0) continue;
       const candidate = [
         image.getAttribute("data-original"),
         image.getAttribute("data-lazy-src"),
@@ -557,7 +592,7 @@
   var MAX_VISUAL_TEXT_JSON_BYTES = 2 * 1024 * 1024;
   var XHTML_NS = "http://www.w3.org/1999/xhtml";
   var SVG_NS = "http://www.w3.org/2000/svg";
-  var TRANSPARENT_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL9WQAAAABJRU5ErkJggg==";
+  var TRANSPARENT_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNgYGBgAAAABQABeqhXUAAAAABJRU5ErkJggg==";
   var OWN_UI = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
   function normalizedText(value) {
     return value.replace(/\s+/g, " ").trim();
@@ -570,7 +605,7 @@
     while (current) {
       if (current.matches(OWN_UI) || current.closest(OWN_UI) || current.closest("[hidden],[aria-hidden='true'],[inert],script,style,noscript,iframe,object,embed")) return false;
       const style = view.getComputedStyle(current);
-      if (style.display === "none" || style.visibility !== "visible" || style.contentVisibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0) return false;
+      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.contentVisibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0) return false;
       if (current === element.ownerDocument.body) break;
       current = current.parentElement;
     }
@@ -842,15 +877,19 @@
     if ((quote === '"' || quote === "'") && content.endsWith(quote)) return content.slice(1, -1);
     return null;
   }
-  function cloneVisual(document2, width, height, options) {
+  function cloneVisual(document2, width, height, options, root = document2.body) {
     const view = document2.defaultView;
-    if (!view || !document2.body) throw new Error("EMPTY_PAGE");
+    if (!view || !root) throw new Error("EMPTY_PAGE");
     const resources = /* @__PURE__ */ new Map();
+    const tokensByUrl = /* @__PURE__ */ new Map();
     let resourceCount = 0;
     const tokenFor = (url) => {
+      const existing = tokensByUrl.get(url);
+      if (existing) return existing;
       if (resourceCount >= MAX_INLINE_RESOURCES) throw new Error("TOO_LARGE");
       const token2 = `data:application/x-pdf-blitzkrieg,${resourceCount++}`;
       resources.set(token2, url);
+      tokensByUrl.set(url, token2);
       return token2;
     };
     const absoluteUrl = (raw) => raw.startsWith("data:") ? raw : new URL(raw, document2.baseURI).href;
@@ -977,15 +1016,49 @@
       }
       return target;
     };
-    const body = cloneNode(document2.body);
+    const body = cloneNode(root);
     if (!body) throw new Error("EMPTY_PAGE");
+    if (options.decorationOnly) while (body.firstChild) body.removeChild(body.firstChild);
     const wrapper = document2.createElementNS(XHTML_NS, "div");
     const bodyBackground = view.getComputedStyle(document2.body).backgroundColor;
     const htmlBackground = view.getComputedStyle(document2.documentElement).backgroundColor;
     const background = bodyBackground && bodyBackground !== "transparent" && bodyBackground !== "rgba(0, 0, 0, 0)" ? bodyBackground : htmlBackground;
-    wrapper.setAttribute("style", `box-sizing:border-box;width:${width}px;min-height:${height}px;margin:0;padding:0;background-color:${background || "#fff"}`);
+    wrapper.setAttribute("style", `box-sizing:border-box;width:${width}px;min-height:${height}px;margin:0;padding:0;background-color:${options.transparentBackground ? "transparent" : background || "#fff"}`);
     wrapper.append(body);
     return { clone: wrapper, resources };
+  }
+  async function normalizeImageResource(document2, resource) {
+    if (resource.mime !== "image/avif") return resource;
+    const image = await loadImage(document2, `data:${resource.mime};base64,${resource.data}`);
+    const sourceWidth = image.naturalWidth;
+    const sourceHeight = image.naturalHeight;
+    if (!(sourceWidth > 0 && sourceHeight > 0)) throw new Error("INVALID_IMAGE");
+    const scale = Math.min(
+      1,
+      4096 / sourceWidth,
+      4096 / sourceHeight,
+      Math.sqrt(16e6 / (sourceWidth * sourceHeight))
+    );
+    if (!Number.isFinite(scale) || scale <= 0) throw new Error("IMAGE_TOO_LARGE");
+    const canvas = document2.createElement("canvas");
+    canvas.width = Math.max(1, Math.floor(sourceWidth * scale));
+    canvas.height = Math.max(1, Math.floor(sourceHeight * scale));
+    try {
+      const context = canvas.getContext("2d", { alpha: false });
+      if (!context) throw new Error("VISUAL_RENDER_FAILED");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      return encodedJpeg(canvas);
+    } finally {
+      canvas.width = 1;
+      canvas.height = 1;
+    }
+  }
+  async function browserImageData(document2, url) {
+    const resource = await imageResource({ ref: "img://visual-source", url, widthHint: 800 }, { allowBrowserFormats: true });
+    const normalized = await normalizeImageResource(document2, resource);
+    return `data:${normalized.mime};base64,${normalized.data}`;
   }
   async function inlineResources(clone, options, warnings) {
     const entries = Array.from(clone.resources.entries());
@@ -997,7 +1070,7 @@
     const fetchOne = (url) => {
       const cached = cache.get(url);
       if (cached) return cached;
-      const promise = imageResource({ ref: "img://visual-source", url, widthHint: 800 }).then((resource) => `data:${resource.mime};base64,${resource.data}`).catch((error) => {
+      const promise = browserImageData(clone.clone.ownerDocument, url).catch((error) => {
         if (error instanceof Error && error.message === "CANCELLED") throw error;
         failures++;
         return TRANSPARENT_PIXEL;
@@ -1053,14 +1126,16 @@
       image.src = url;
     });
   }
-  async function renderSlice(document2, xml, width, totalHeight, slice, scale) {
+  async function renderSlice(document2, xml, width, totalHeight, slice, scale, transparent = false) {
     const output = document2.createElement("canvas");
     output.width = Math.max(1, Math.floor(width * scale));
     output.height = Math.max(1, Math.floor(slice.height * scale));
-    const context = output.getContext("2d", { alpha: false });
+    const context = output.getContext("2d", { alpha: transparent });
     if (!context) throw new Error("VISUAL_RENDER_FAILED");
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, output.width, output.height);
+    if (!transparent) {
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, output.width, output.height);
+    }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${output.width}" height="${output.height}" viewBox="0 ${slice.top} ${width} ${slice.height}"><foreignObject x="0" y="0" width="${width}" height="${totalHeight}">${xml}</foreignObject></svg>`;
     const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     const image = await loadImage(document2, url);
@@ -1075,11 +1150,39 @@
     }
     throw new Error("TOO_LARGE");
   }
+  function encodedPng(canvas) {
+    const data = canvas.toDataURL("image/png").split(",", 2)[1] || "";
+    if (!data || data.length * 3 / 4 > 5 * 1024 * 1024) throw new Error("TOO_LARGE");
+    return { mime: "image/png", data };
+  }
+  async function rasterizeIndependentElement(document2, element, options = {}) {
+    const view = document2.defaultView;
+    if (!view) throw new Error("EMPTY_PAGE");
+    const rect = element.getBoundingClientRect();
+    const width = Math.ceil(rect.width);
+    const height = Math.ceil(rect.height);
+    if (width < 1 || height < 1) throw new Error("EMPTY_IMAGE");
+    const scaleLimit = Math.min(2, 4096 / width, 8192 / height, Math.sqrt(16e6 / (width * height)));
+    const scale = Math.min(Math.max(0.75, Math.min(view.devicePixelRatio || 1, 2)), scaleLimit);
+    if (!Number.isFinite(scale) || scale < 0.75) throw new Error("TOO_LARGE");
+    const localOptions = __spreadProps(__spreadValues({}, options), { transparentBackground: true });
+    const cloned = cloneVisual(document2, width, height, localOptions, element);
+    const warnings = [];
+    await inlineResources(cloned, localOptions, warnings);
+    if (!cloned.xml) throw new Error("VISUAL_RENDER_FAILED");
+    const canvas = await renderSlice(document2, cloned.xml, width, height, { top: 0, height }, scale, true);
+    try {
+      return encodedPng(canvas);
+    } finally {
+      canvas.width = 1;
+      canvas.height = 1;
+    }
+  }
   function mostlyBlank(document2, canvas) {
     const sample = document2.createElement("canvas");
     sample.width = 96;
     sample.height = 96;
-    const context = sample.getContext("2d", { alpha: false });
+    const context = sample.getContext("2d", { alpha: false, willReadFrequently: true });
     if (!context) return true;
     context.fillStyle = "#fff";
     context.fillRect(0, 0, sample.width, sample.height);
@@ -1101,7 +1204,8 @@
     const view = document2.defaultView;
     if (!view || !document2.body) throw new Error("EMPTY_PAGE");
     const width = Math.ceil(Math.max(document2.documentElement.scrollWidth, document2.body.scrollWidth, view.innerWidth));
-    const height = Math.ceil(Math.max(document2.documentElement.scrollHeight, document2.body.scrollHeight));
+    const bodyRect = document2.body.getBoundingClientRect();
+    const height = Math.ceil(Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY));
     if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
     checkpoint(options);
@@ -1173,6 +1277,370 @@
     };
   }
 
+  // src/structured.ts
+  var MAX_STRUCTURED_PAGES = 200;
+  var MAX_DOM_NODES = 6e4;
+  var MAX_STRUCTURED_ELEMENTS = 3e4;
+  var MAX_STRUCTURED_ELEMENTS_PER_PAGE = 4e3;
+  var MAX_STRUCTURED_TEXT_CHARS = 6e5;
+  var MAX_STRUCTURED_JSON_BYTES = 6 * 1024 * 1024;
+  var MAX_LOCAL_FALLBACKS = 300;
+  var MAX_TOTAL_IMAGE_CHARS2 = 44 * 1024 * 1024;
+  var OWN_UI2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  function rounded2(value) {
+    return Math.round(value * 1e3) / 1e3;
+  }
+  function checkpoint2(options) {
+    var _a;
+    if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+  }
+  function intersects(element, slice) {
+    return element.y < slice.top + slice.height && element.y + element.height > slice.top;
+  }
+  function layoutStructuredElements(elements, slices, sourceWidth = Number.POSITIVE_INFINITY) {
+    const pages = slices.map(() => []);
+    const encoder = new TextEncoder();
+    let truncated = false;
+    let total = 0;
+    let characters = 0;
+    let jsonBytes = 0;
+    for (const element of elements) {
+      if (![element.x, element.y, element.width, element.height].every(Number.isFinite) || element.width <= 0 || element.height <= 0) {
+        truncated = true;
+        continue;
+      }
+      for (let index = 0; index < slices.length; index++) {
+        const slice = slices[index];
+        const isText = element.type === "text";
+        const center = element.y + element.height / 2;
+        if (isText ? !(center >= slice.top && center < slice.top + slice.height) : !intersects(element, slice)) continue;
+        if (pages[index].length >= MAX_STRUCTURED_ELEMENTS_PER_PAGE || total >= MAX_STRUCTURED_ELEMENTS || characters >= MAX_STRUCTURED_TEXT_CHARS) {
+          truncated = true;
+          break;
+        }
+        let placed = __spreadProps(__spreadValues({}, element), { y: rounded2(element.y - slice.top) });
+        if (placed.type === "text") {
+          const left = Math.max(0, placed.x);
+          const right = Math.min(sourceWidth, placed.x + placed.width);
+          const top = Math.max(0, placed.y);
+          const bottom = Math.min(slice.height, placed.y + placed.height);
+          if (right - left <= 0 || bottom - top <= 0) {
+            truncated = true;
+            continue;
+          }
+          placed = __spreadProps(__spreadValues({}, placed), { x: rounded2(left), y: rounded2(top), width: rounded2(right - left), height: rounded2(bottom - top) });
+          if (characters + placed.text.length > MAX_STRUCTURED_TEXT_CHARS) {
+            truncated = true;
+            break;
+          }
+        }
+        const bytes = encoder.encode(JSON.stringify(placed)).length + 1;
+        if (jsonBytes + bytes > MAX_STRUCTURED_JSON_BYTES) {
+          truncated = true;
+          break;
+        }
+        pages[index].push(placed);
+        total++;
+        jsonBytes += bytes;
+        if (placed.type === "text") characters += placed.text.length;
+      }
+    }
+    return { pages, truncated };
+  }
+  function androidColor(value) {
+    const input = value.trim().toLowerCase();
+    if (!input || input === "transparent") return null;
+    const short = /^#([0-9a-f]{3,4})$/i.exec(input);
+    if (short) {
+      const digits = short[1].split("").map((character) => character + character).join("");
+      return androidColor(`#${digits}`);
+    }
+    const hex = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(input);
+    if (hex) return hex[2] ? `#${hex[2]}${hex[1]}`.toUpperCase() : `#${hex[1]}`.toUpperCase();
+    const rgb = /^rgba?\(\s*([^)]*)\)$/.exec(input);
+    if (!rgb) return null;
+    const parts = rgb[1].split(/[\s,\/]+/).filter(Boolean);
+    if (parts.length < 3) return null;
+    const channel = (part) => {
+      const number = Number.parseFloat(part);
+      if (!Number.isFinite(number)) return null;
+      return Math.round(Math.max(0, Math.min(255, part.endsWith("%") ? number * 2.55 : number)));
+    };
+    const channels = parts.slice(0, 3).map(channel);
+    if (channels.some((channel2) => channel2 === null)) return null;
+    let alpha = 255;
+    if (parts.length >= 4) {
+      const parsed = Number.parseFloat(parts[3]);
+      if (!Number.isFinite(parsed)) return null;
+      alpha = Math.round(Math.max(0, Math.min(1, parts[3].endsWith("%") ? parsed / 100 : parsed)) * 255);
+    }
+    if (alpha === 0) return null;
+    const hexChannel = (number) => number.toString(16).padStart(2, "0");
+    const color = channels.map(hexChannel).join("");
+    return alpha === 255 ? `#${color}`.toUpperCase() : `#${hexChannel(alpha)}${color}`.toUpperCase();
+  }
+  function decoration(element, style, rect, view) {
+    const x = rect.left + view.scrollX;
+    const y = rect.top + view.scrollY;
+    const base = { x: rounded2(x), y: rounded2(y), width: rounded2(rect.width), height: rounded2(rect.height) };
+    const fill = androidColor(style.backgroundColor);
+    const radius = Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0);
+    const widths = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].map((value) => Math.max(0, Number.parseFloat(value) || 0));
+    const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor].map(androidColor);
+    const styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
+    const visibleBorders = widths.map((width, index) => ({ width, color: colors[index], style: styles[index] })).filter((border) => border.width > 0 && border.color && border.style !== "none" && border.style !== "hidden");
+    if (!visibleBorders.length) return fill ? [__spreadProps(__spreadValues({ type: "rect" }, base), { fill, radius })] : [];
+    const uniform = visibleBorders.length === 4 && widths.every((width) => width === widths[0]) && colors.every((color) => color === colors[0]) && styles.every((value) => value === "solid");
+    if (uniform) {
+      return [__spreadProps(__spreadValues(__spreadValues({ type: "rect" }, base), fill ? { fill } : {}), { stroke: colors[0], strokeWidth: widths[0], radius })];
+    }
+    const output = fill ? [__spreadProps(__spreadValues({ type: "rect" }, base), { fill, radius })] : [];
+    const sides = [
+      { x, y, width: rect.width, height: widths[0], color: colors[0] },
+      { x: x + rect.width - widths[1], y, width: widths[1], height: rect.height, color: colors[1] },
+      { x, y: y + rect.height - widths[2], width: rect.width, height: widths[2], color: colors[2] },
+      { x, y, width: widths[3], height: rect.height, color: colors[3] }
+    ];
+    sides.forEach((side, index) => {
+      if (widths[index] <= 0 || !side.color || styles[index] === "none" || styles[index] === "hidden") return;
+      output.push({
+        type: "rect",
+        x: rounded2(side.x),
+        y: rounded2(side.y),
+        width: rounded2(side.width),
+        height: rounded2(side.height),
+        fill: side.color,
+        radius: 0
+      });
+    });
+    return output;
+  }
+  function imageFit(style) {
+    return style.objectFit === "cover" || style.objectFit === "contain" ? style.objectFit : "fill";
+  }
+  async function captureStructuredDocument(document2, options = {}) {
+    var _a, _b;
+    const view = document2.defaultView;
+    if (!view || !document2.body) throw new Error("EMPTY_PAGE");
+    checkpoint2(options);
+    const width = Math.ceil(Math.max(document2.documentElement.scrollWidth, document2.body.scrollWidth, view.innerWidth));
+    const bodyRect = document2.body.getBoundingClientRect();
+    const height = Math.ceil(Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY));
+    if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
+    if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
+    const plan = planVisualSlices(width, height, boundariesOf(document2, width), options.maxPages || MAX_STRUCTURED_PAGES);
+    if (!plan.slices.length) throw new Error("EMPTY_PAGE");
+    const warnings = [];
+    if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u7ED3\u6784\u5316\u5143\u7D20\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
+    const records = [];
+    const images = [];
+    const refsByUrl = /* @__PURE__ */ new Map();
+    const resources = {};
+    const fallbackTasks = [];
+    let order = 0;
+    let nodes = 0;
+    let truncatedText = false;
+    let unsupported = 0;
+    let fallbackOverflow = 0;
+    const record = (element) => {
+      records.push({ order: order++, element });
+    };
+    const sourceUrl = ((_a = document2.location) == null ? void 0 : _a.href) || document2.baseURI || "";
+    const htmlFill = androidColor(view.getComputedStyle(document2.documentElement).backgroundColor);
+    if (htmlFill) record({ type: "rect", x: 0, y: 0, width, height, fill: htmlFill, radius: 0 });
+    const addImage = (element, url, role, style) => {
+      const rect = element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      let ref = refsByUrl.get(url);
+      if (!ref) {
+        ref = `img://structured-${images.length}`;
+        refsByUrl.set(url, ref);
+        const natural = element instanceof view.HTMLImageElement ? element.naturalWidth : rect.width;
+        images.push({ ref, url, widthHint: Math.min(8192, Math.max(16, Math.round(natural || rect.width || 800))) });
+      }
+      record({
+        type: "image",
+        ref,
+        x: rounded2(rect.left + view.scrollX),
+        y: rounded2(rect.top + view.scrollY),
+        width: rounded2(rect.width),
+        height: rounded2(rect.height),
+        role,
+        fit: imageFit(style),
+        radius: Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0)
+      });
+    };
+    const addFallback = (element, role, decorationOnly, complex) => {
+      const rect = element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      if (fallbackTasks.length >= MAX_LOCAL_FALLBACKS) {
+        fallbackOverflow++;
+        return;
+      }
+      const style = view.getComputedStyle(element);
+      const ref = `img://${role}-${fallbackTasks.length}`;
+      fallbackTasks.push({ element, ref, decorationOnly, complex });
+      record({
+        type: "image",
+        ref,
+        x: rounded2(rect.left + view.scrollX),
+        y: rounded2(rect.top + view.scrollY),
+        width: rounded2(rect.width),
+        height: rounded2(rect.height),
+        role,
+        fit: "fill",
+        radius: Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0)
+      });
+    };
+    const walker = document2.createTreeWalker(
+      document2.body,
+      1 | 4
+      /* element and text nodes */
+    );
+    let current = walker.nextNode();
+    while (current) {
+      checkpoint2(options);
+      if (++nodes > MAX_DOM_NODES) {
+        truncatedText = true;
+        break;
+      }
+      if (current.nodeType === view.Node.TEXT_NODE) {
+        const text = current;
+        const parent = text.parentElement;
+        if (!parent || !(text.textContent || "").trim() || parent.closest("svg,canvas,script,style,noscript,iframe,object,embed") || !visibleTextParent(parent, view)) {
+          current = walker.nextNode();
+          continue;
+        }
+        const style2 = view.getComputedStyle(parent);
+        if (style2.writingMode && style2.writingMode !== "horizontal-tb") {
+          truncatedText = true;
+          current = walker.nextNode();
+          continue;
+        }
+        const laidOut2 = textNodeLines(document2, text, options);
+        if (!laidOut2.complete) truncatedText = true;
+        const weight = Number.parseInt(style2.fontWeight, 10);
+        const bold = /bold/i.test(style2.fontWeight) || Number.isFinite(weight) && weight >= 600;
+        const fontSize = Number.parseFloat(style2.fontSize);
+        const color = androidColor(style2.color) || "#111111";
+        for (const line of laidOut2.lines) {
+          if (!Number.isFinite(fontSize) || fontSize < 1 || fontSize > 512) {
+            truncatedText = true;
+            continue;
+          }
+          record({
+            type: "text",
+            text: line.text,
+            x: rounded2(line.rect.left + view.scrollX),
+            y: rounded2(line.rect.top + view.scrollY),
+            width: rounded2(line.rect.width),
+            height: rounded2(line.rect.height),
+            fontSize,
+            bold,
+            italic: /italic|oblique/i.test(style2.fontStyle),
+            color
+          });
+        }
+        current = walker.nextNode();
+        continue;
+      }
+      const element = current;
+      const tag = element.tagName.toUpperCase();
+      if (element.matches(OWN_UI2) || element.closest(OWN_UI2) || ((_b = element.parentElement) == null ? void 0 : _b.closest("svg,canvas")) || element.closest("[hidden],[aria-hidden='true'],[inert],script,style,noscript,iframe,object,embed") || !visibleTextParent(element, view)) {
+        current = walker.nextNode();
+        continue;
+      }
+      const rect = element.getBoundingClientRect();
+      const style = view.getComputedStyle(element);
+      if (tag === "IMG") {
+        const source = imageSource(element);
+        if (!source) warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u5360\u4F4D\u56FE\u7247");
+        else {
+          try {
+            addImage(element, new URL(source, sourceUrl).href, "image", style);
+          } catch (e) {
+            warnings.push("\u5DF2\u8DF3\u8FC7\u5730\u5740\u65E0\u6548\u7684\u56FE\u7247");
+          }
+        }
+      } else if (tag === "VIDEO") {
+        const poster = element.poster;
+        if (poster) {
+          try {
+            addImage(element, new URL(poster, sourceUrl).href, "image", style);
+          } catch (e) {
+            unsupported++;
+          }
+        } else unsupported++;
+      } else if (tag === "SVG") addFallback(element, "icon", false, false);
+      else if (tag === "CANVAS") addFallback(element, "fallback", false, true);
+      else if (["IFRAME", "OBJECT", "EMBED"].includes(tag)) unsupported++;
+      else if (rect.width > 0 && rect.height > 0) {
+        const complex = Boolean(style.backgroundImage && style.backgroundImage !== "none" || style.clipPath && style.clipPath !== "none" || style.maskImage && style.maskImage !== "none");
+        if (complex) addFallback(element, "fallback", true, true);
+        else decoration(element, style, rect, view).forEach(record);
+      }
+      current = walker.nextNode();
+    }
+    let cursor = 0;
+    let failedFallbacks = 0;
+    let complexFallbacks = 0;
+    let totalCharacters = 0;
+    const failedRefs = /* @__PURE__ */ new Set();
+    const worker = async () => {
+      var _a2;
+      while (cursor < fallbackTasks.length) {
+        checkpoint2(options);
+        const index = cursor++;
+        const task = fallbackTasks[index];
+        try {
+          const resource = await rasterizeIndependentElement(document2, task.element, __spreadProps(__spreadValues({}, options), {
+            decorationOnly: task.decorationOnly
+          }));
+          totalCharacters += resource.data.length;
+          if (totalCharacters > MAX_TOTAL_IMAGE_CHARS2) throw new Error("TOO_LARGE");
+          resources[task.ref] = resource;
+          if (task.complex) complexFallbacks++;
+        } catch (error) {
+          if (error instanceof Error && ["CANCELLED", "TOO_LARGE"].includes(error.message)) throw error;
+          failedRefs.add(task.ref);
+          failedFallbacks++;
+        } finally {
+          (_a2 = options.onProgress) == null ? void 0 : _a2.call(options, index + 1, fallbackTasks.length, "resources");
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, fallbackTasks.length) }, worker));
+    const finalElements = records.filter((item) => !(item.element.type === "image" && failedRefs.has(item.element.ref))).sort((a, b) => a.order - b.order).map((item) => item.element);
+    if (!finalElements.length) throw new Error("EMPTY_PAGE");
+    const laidOut = layoutStructuredElements(finalElements, plan.slices, width);
+    if (truncatedText || laidOut.truncated) warnings.push("\u53EF\u89C1\u5143\u7D20\u8FC7\u591A\u6216\u5750\u6807\u4E0D\u53D7\u652F\u6301\uFF0C\u7ED3\u6784\u5316\u5185\u5BB9\u5DF2\u6309\u5B89\u5168\u4E0A\u9650\u622A\u65AD");
+    if (failedFallbacks) warnings.push(`${failedFallbacks} \u4E2A\u72EC\u7ACB\u56FE\u6807\u6216\u5C40\u90E8\u964D\u7EA7\u533A\u57DF\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u5DF2\u8DF3\u8FC7`);
+    if (complexFallbacks) warnings.push(`${complexFallbacks} \u5904\u753B\u5E03\u6216\u590D\u6742\u80CC\u666F\u5DF2\u6309\u72EC\u7ACB\u5C40\u90E8\u56FE\u50CF\u4FDD\u7559\uFF0C\u672A\u751F\u6210\u6574\u9875\u622A\u56FE`);
+    if (fallbackOverflow) warnings.push(`${fallbackOverflow} \u5904\u5C40\u90E8\u964D\u7EA7\u5185\u5BB9\u8D85\u8FC7\u6570\u91CF\u4E0A\u9650\uFF0C\u5DF2\u8DF3\u8FC7`);
+    if (unsupported) warnings.push(`${unsupported} \u5904\u5D4C\u5165\u5185\u5BB9\u65E0\u6CD5\u5B89\u5168\u62C6\u5206\uFF0C\u5DF2\u8DF3\u8FC7`);
+    return {
+      contract: {
+        contract: "pdf-blitzkrieg/page-content",
+        version: 2,
+        meta: {
+          title: document2.title.trim().slice(0, 300) || "Untitled",
+          sourceUrl,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          layout: "structured"
+        },
+        pages: laidOut.pages.map((elements, index) => ({ blocks: [{
+          type: "layout",
+          sourceWidth: width,
+          sourceHeight: plan.slices[index].height,
+          elements
+        }] })),
+        resources
+      },
+      images,
+      warnings
+    };
+  }
+
   // src/main.ts
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
@@ -1181,7 +1649,8 @@
   var IMAGE_BUDGET_MS = 9e4;
   var TOTAL_BUDGET_MS = 8 * 6e4;
   function layoutMode() {
-    return readValue("layoutMode", "visual") === "article" ? "article" : "visual";
+    const saved = readValue("layoutMode", "structured");
+    return saved === "visual" || saved === "article" ? saved : "structured";
   }
   function token() {
     let value = readValue("token", "");
@@ -1219,9 +1688,13 @@
         writeValue("bridgePort", 0);
         alert("\u4EE4\u724C\u5DF2\u4FDD\u5B58");
       });
-      GM_registerMenuCommand("\u4F7F\u7528\u539F\u7248\u7F51\u9875\u5E03\u5C40\uFF08\u9ED8\u8BA4\uFF09", () => {
+      GM_registerMenuCommand("\u4F7F\u7528\u5143\u7D20\u4FDD\u771F\u5E03\u5C40\uFF08\u9ED8\u8BA4\uFF09", () => {
+        writeValue("layoutMode", "structured");
+        alert("\u5DF2\u9009\u62E9\u5143\u7D20\u4FDD\u771F\uFF1A\u6587\u672C\u3001\u56FE\u7247\u3001\u56FE\u6807\u548C\u5BB9\u5668\u6309\u539F\u987A\u5E8F\u72EC\u7ACB\u8F93\u51FA");
+      });
+      GM_registerMenuCommand("\u4F7F\u7528\u6574\u9875\u5FEB\u7167\uFF08\u517C\u5BB9\u6A21\u5F0F\uFF09", () => {
         writeValue("layoutMode", "visual");
-        alert("\u5DF2\u9009\u62E9\u539F\u7248\u7F51\u9875\u5E03\u5C40\uFF1A\u4FDD\u7559\u680F\u76EE\u3001\u5361\u7247\u3001\u56FE\u7247\u548C\u76F8\u5BF9\u4F4D\u7F6E");
+        alert("\u5DF2\u9009\u62E9\u6574\u9875\u5FEB\u7167\uFF1A\u4FDD\u7559\u5916\u89C2\uFF0C\u4F46\u9875\u9762\u4E3B\u4F53\u662F\u4F4D\u56FE\uFF0C\u4EC5\u5EFA\u8BAE\u517C\u5BB9\u590D\u6742\u9875\u9762\u65F6\u4F7F\u7528");
       });
       GM_registerMenuCommand("\u4F7F\u7528\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", () => {
         writeValue("layoutMode", "article");
@@ -1316,8 +1789,19 @@
               if (extracted.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
               return extracted;
             }
-            this.status("\u6B63\u5728\u4FDD\u7559\u7F51\u9875\u89C6\u89C9\u5E03\u5C40\u2026");
+            const mode = layoutMode();
+            this.status(mode === "structured" ? "\u6B63\u5728\u63D0\u53D6\u72EC\u7ACB\u7F51\u9875\u5143\u7D20\u2026" : "\u6B63\u5728\u4FDD\u7559\u6574\u9875\u89C6\u89C9\u5FEB\u7167\u2026");
             try {
+              if (mode === "structured") {
+                const structured = await captureStructuredDocument(document, {
+                  shouldCancel,
+                  onProgress: (completed, total) => {
+                    if (this.running && total > 0) this.status(`\u5904\u7406\u72EC\u7ACB\u56FE\u6807\u4E0E\u5C40\u90E8\u5185\u5BB9 ${completed}/${total}\u2026`);
+                  }
+                });
+                if (!structured.contract.pages.length) throw new Error("EMPTY_PAGE");
+                return structured;
+              }
               const visual = await captureVisualDocument(document, {
                 shouldCancel,
                 onProgress: (completed, total, phase) => {
@@ -1328,12 +1812,12 @@
               if (!visual.contract.pages.length) throw new Error("EMPTY_PAGE");
               return visual;
             } catch (error) {
-              const code = error instanceof Error ? error.message : "VISUAL_RENDER_FAILED";
+              const code = error instanceof Error ? error.message : "STRUCTURED_RENDER_FAILED";
               if (code === "CANCELLED" || code === "PAGE_TIMEOUT") throw error;
-              console.warn("PDF Blitzkrieg visual capture failed; using article fallback", error);
-              this.status("\u89C6\u89C9\u5FEB\u7167\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026");
+              console.warn(`PDF Blitzkrieg ${mode} capture failed; using article fallback`, error);
+              this.status(mode === "structured" ? "\u5143\u7D20\u63D0\u53D6\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026" : "\u89C6\u89C9\u5FEB\u7167\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026");
               const fallback = extractDocument(document);
-              fallback.warnings.unshift(`\u539F\u7248\u7F51\u9875\u5E03\u5C40\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40`);
+              fallback.warnings.unshift(mode === "structured" ? `\u5143\u7D20\u4FDD\u771F\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u5E03\u5C40` : `\u6574\u9875\u5FEB\u7167\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40`);
               if (fallback.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
               return fallback;
             }
@@ -1352,6 +1836,7 @@
     async loadImages(extracted) {
       let cursor = 0;
       let completed = 0;
+      let totalCharacters = Object.values(extracted.contract.resources).reduce((sum, resource) => sum + resource.data.length, 0);
       const deadline = Date.now() + IMAGE_BUDGET_MS;
       const worker = async () => {
         while (cursor < extracted.images.length) {
@@ -1361,14 +1846,22 @@
           const image = extracted.images[index];
           this.status(`\u5904\u7406\u56FE\u7247 ${Math.min(completed + 1, extracted.images.length)}/${extracted.images.length}\u2026`);
           try {
-            const resource = await imageResource(image);
+            let resource = await imageResource(image, { allowBrowserFormats: extracted.contract.version === 2 });
+            if (extracted.contract.version === 2) resource = await normalizeImageResource(document, resource);
             this.checkpoint();
+            totalCharacters += resource.data.length;
+            if (totalCharacters > 44 * 1024 * 1024) throw new Error("TOO_LARGE");
             extracted.contract.resources[image.ref] = resource;
           } catch (error) {
-            if (error instanceof Error && error.message === "CANCELLED") throw error;
+            if (error instanceof Error && ["CANCELLED", "TOO_LARGE"].includes(error.message)) throw error;
             extracted.warnings.push(`\u5DF2\u8DF3\u8FC7\u56FE\u7247 ${image.ref}`);
             for (const page of extracted.contract.pages) {
-              page.blocks = page.blocks.filter((block) => block.ref !== image.ref);
+              page.blocks = page.blocks.map((block) => {
+                if (block.type === "layout" && Array.isArray(block.elements)) {
+                  return __spreadProps(__spreadValues({}, block), { elements: block.elements.filter((element) => element.ref !== image.ref) });
+                }
+                return block;
+              }).filter((block) => block.ref !== image.ref);
             }
           } finally {
             completed++;
@@ -1456,7 +1949,7 @@
       const failedPages = Number(result.failedPages || 0);
       const warningCount = Number(((_a = result.warnings) == null ? void 0 : _a.length) || 0) + extracted.warnings.length + failedPages;
       this.button.style.background = warningCount ? "#a15c00" : "#18794e";
-      const layoutLabel = extracted.contract.meta.layout === "visual" ? "\u539F\u7248\u5E03\u5C40" : "\u6B63\u6587\u91CD\u6392";
+      const layoutLabel = extracted.contract.meta.layout === "structured" ? "\u5143\u7D20\u4FDD\u771F" : extracted.contract.meta.layout === "visual" ? "\u6574\u9875\u5FEB\u7167" : "\u6B63\u6587\u91CD\u6392";
       this.status(warningCount ? `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${warningCount} \u6761\u8B66\u544A` : `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${result.pages || 0} \u9875`);
       if (extracted.warnings.length) console.warn("PDF Blitzkrieg", extracted.warnings);
       if ((_b = result.warnings) == null ? void 0 : _b.length) console.warn("PDF Blitzkrieg", result.warnings);
@@ -1522,7 +2015,7 @@
         case "TIMEOUT":
           return "\u751F\u6210\u8D85\u65F6\uFF0C\u5DF2\u53D6\u6D88\u5E76\u6E05\u7406";
         case "PAGE_TIMEOUT":
-          return "\u9875\u9762\u5C55\u5F00\u6216\u89C6\u89C9\u5FEB\u7167\u8D85\u65F6\uFF0C\u8BF7\u51CF\u5C11\u5185\u5BB9\u540E\u91CD\u8BD5";
+          return "\u9875\u9762\u5C55\u5F00\u6216\u5143\u7D20\u63D0\u53D6\u8D85\u65F6\uFF0C\u8BF7\u51CF\u5C11\u5185\u5BB9\u540E\u91CD\u8BD5";
         case "IMAGE_TIMEOUT":
           return "\u56FE\u7247\u5904\u7406\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5";
         case "EMPTY_PAGE":
