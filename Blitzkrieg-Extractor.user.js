@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.1.4
+// @version      0.1.5
 // @description  Preserve web layout or extract readable articles, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -401,7 +401,6 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
   function heightOf(document2) {
-    var _a, _b;
     return Math.max(((_a = document2.documentElement) == null ? void 0 : _a.scrollHeight) || 0, ((_b = document2.body) == null ? void 0 : _b.scrollHeight) || 0);
   }
   function placeholder2(source) {
@@ -548,10 +547,227 @@
   var MAX_INLINE_RESOURCES = 1500;
   var MAX_INLINE_RESOURCE_CHARS = 44 * 1024 * 1024;
   var MAX_TOTAL_IMAGE_CHARS = 44 * 1024 * 1024;
+  var MAX_VISUAL_TEXT_NODES = 3e4;
+  var MAX_VISUAL_TEXT_RUNS = 3e4;
+  var MAX_VISUAL_TEXT_RUNS_PER_SLICE = 2e3;
+  var MAX_VISUAL_TEXT_CHARS = 6e5;
+  var MAX_VISUAL_TEXT_RUN_CHARS = 2e3;
+  var MAX_VISUAL_TEXT_NODE_CHARS = 2e5;
+  var MAX_VISUAL_TEXT_JSON_BYTES = 2 * 1024 * 1024;
   var XHTML_NS = "http://www.w3.org/1999/xhtml";
   var SVG_NS = "http://www.w3.org/2000/svg";
   var TRANSPARENT_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL9WQAAAABJRU5ErkJggg==";
   var OWN_UI = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  function normalizedText(value) {
+    return value.replace(/\s+/g, " ").trim();
+  }
+  function rounded(value) {
+    return Math.round(value * 1e3) / 1e3;
+  }
+  function visibleTextParent(element, view) {
+    let current = element;
+    while (current) {
+      if (current.matches(OWN_UI) || current.closest(OWN_UI) || current.closest("[hidden],[aria-hidden='true'],[inert],script,style,noscript,iframe,object,embed")) return false;
+      const style = view.getComputedStyle(current);
+      if (style.display === "none" || style.visibility !== "visible" || style.contentVisibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0) return false;
+      if (current === element.ownerDocument.body) break;
+      current = current.parentElement;
+    }
+    return true;
+  }
+  function textNodeLines(document2, node, options) {
+    const value = node.textContent || "";
+    const range = document2.createRange();
+    const rectangles = () => Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
+    const lines = [];
+    if (!value.trim()) return { lines, complete: true };
+    range.selectNodeContents(node);
+    const initial = rectangles();
+    if (!initial.length) return { lines, complete: true };
+    if (initial.length === 1) {
+      const text = normalizedText(value);
+      if (text) lines.push({ text, rect: initial[0] });
+      return { lines, complete: true };
+    }
+    let start = 0;
+    let complete = true;
+    let iterations = 0;
+    while (start < value.length) {
+      checkpoint(options);
+      while (start < value.length && /\s/.test(value[start])) start++;
+      if (start >= value.length) break;
+      if (++iterations > initial.length + 8) {
+        complete = false;
+        break;
+      }
+      range.setStart(node, start);
+      range.setEnd(node, value.length);
+      const remaining = rectangles();
+      if (!remaining.length) {
+        if (normalizedText(value.slice(start))) complete = false;
+        break;
+      }
+      if (remaining.length === 1) {
+        const text2 = normalizedText(value.slice(start));
+        if (text2) lines.push({ text: text2, rect: remaining[0] });
+        break;
+      }
+      let low = start + 1;
+      let high = value.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        range.setEnd(node, middle);
+        if (rectangles().length > 1) high = middle;
+        else low = middle + 1;
+      }
+      const split = low;
+      const lineEnd = Math.max(start + 1, split - 1);
+      range.setEnd(node, lineEnd);
+      const lineRect = rectangles()[0];
+      const text = normalizedText(value.slice(start, lineEnd));
+      if (text && lineRect) lines.push({ text, rect: lineRect });
+      const next = split - 1;
+      start = next > start ? next : start + 1;
+    }
+    return { lines, complete };
+  }
+  function collectVisualText(document2, options) {
+    const view = document2.defaultView;
+    if (!view || !document2.body) return { runs: [], truncated: false, hasVisibleText: false };
+    const runs = [];
+    const walker = document2.createTreeWalker(
+      document2.body,
+      4
+      /* NodeFilter.SHOW_TEXT */
+    );
+    let truncated = false;
+    let nodes = 0;
+    let characters = 0;
+    let current = walker.nextNode();
+    while (current) {
+      checkpoint(options);
+      if (++nodes > MAX_VISUAL_TEXT_NODES) {
+        truncated = true;
+        break;
+      }
+      const parent = current.parentElement;
+      const raw = current.textContent || "";
+      if (!parent || !raw.trim() || !visibleTextParent(parent, view)) {
+        current = walker.nextNode();
+        continue;
+      }
+      const style = view.getComputedStyle(parent);
+      if (style.writingMode !== "horizontal-tb") {
+        if (normalizedText(raw)) truncated = true;
+        current = walker.nextNode();
+        continue;
+      }
+      if (raw.length > MAX_VISUAL_TEXT_NODE_CHARS) {
+        truncated = true;
+        current = walker.nextNode();
+        continue;
+      }
+      const fontSize = Number.parseFloat(style.fontSize);
+      const weight = Number.parseInt(style.fontWeight, 10);
+      const bold = /bold/i.test(style.fontWeight) || Number.isFinite(weight) && weight >= 600;
+      const laidOut = textNodeLines(document2, current, options);
+      if (!laidOut.complete) truncated = true;
+      for (const line of laidOut.lines) {
+        if (runs.length >= MAX_VISUAL_TEXT_RUNS || characters >= MAX_VISUAL_TEXT_CHARS) {
+          truncated = true;
+          break;
+        }
+        let text = line.text.slice(0, MAX_VISUAL_TEXT_RUN_CHARS);
+        if (text.length !== line.text.length) truncated = true;
+        if (characters + text.length > MAX_VISUAL_TEXT_CHARS) {
+          truncated = true;
+          break;
+        }
+        if (!Number.isFinite(fontSize) || fontSize < 1 || fontSize > 512) {
+          truncated = true;
+          continue;
+        }
+        runs.push({
+          text,
+          x: line.rect.left + view.scrollX,
+          y: line.rect.top + view.scrollY,
+          width: line.rect.width,
+          height: line.rect.height,
+          fontSize,
+          bold
+        });
+        characters += text.length;
+      }
+      if (truncated && (runs.length >= MAX_VISUAL_TEXT_RUNS || characters >= MAX_VISUAL_TEXT_CHARS)) break;
+      current = walker.nextNode();
+    }
+    const hasVisibleText = typeof document2.body.innerText === "string" ? Boolean(document2.body.innerText.trim()) : runs.length > 0;
+    return { runs, truncated, hasVisibleText };
+  }
+  function layoutVisualTextRuns(runs, slices, sourceWidth) {
+    const output = slices.map(() => []);
+    let truncated = false;
+    let totalRuns = 0;
+    let totalCharacters = 0;
+    let totalJsonBytes = 0;
+    const encoder = new TextEncoder();
+    for (const run of runs) {
+      if (![run.x, run.y, run.width, run.height, run.fontSize].every(Number.isFinite) || !run.text.trim()) {
+        truncated = true;
+        continue;
+      }
+      const center = run.y + run.height / 2;
+      let low = 0;
+      let high = slices.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (slices[middle].top + slices[middle].height <= center) low = middle + 1;
+        else high = middle;
+      }
+      const index = low;
+      const slice = slices[index];
+      if (!slice || center < slice.top || center >= slice.top + slice.height) {
+        truncated = true;
+        continue;
+      }
+      const left = Math.max(0, run.x);
+      const right = Math.min(sourceWidth, run.x + run.width);
+      const top = Math.max(0, run.y - slice.top);
+      const bottom = Math.min(slice.height, run.y + run.height - slice.top);
+      if (right - left <= 0 || bottom - top <= 0) {
+        truncated = true;
+        continue;
+      }
+      if (output[index].length >= MAX_VISUAL_TEXT_RUNS_PER_SLICE || totalRuns >= MAX_VISUAL_TEXT_RUNS || totalCharacters >= MAX_VISUAL_TEXT_CHARS) {
+        truncated = true;
+        break;
+      }
+      const text = run.text.slice(0, MAX_VISUAL_TEXT_RUN_CHARS);
+      if (text.length !== run.text.length || totalCharacters + text.length > MAX_VISUAL_TEXT_CHARS) {
+        truncated = true;
+        if (totalCharacters + text.length > MAX_VISUAL_TEXT_CHARS) break;
+      }
+      const placed = {
+        text,
+        x: rounded(left),
+        y: rounded(top),
+        width: rounded(right - left),
+        height: rounded(bottom - top),
+        fontSize: run.fontSize,
+        bold: run.bold
+      };
+      const bytes = encoder.encode(JSON.stringify(placed)).length + 1;
+      if (totalJsonBytes + bytes > MAX_VISUAL_TEXT_JSON_BYTES) {
+        truncated = true;
+        break;
+      }
+      output[index].push(placed);
+      totalRuns++;
+      totalCharacters += text.length;
+      totalJsonBytes += bytes;
+    }
+    return { slices: output, truncated };
+  }
   function planVisualSlices(width, height, boundaries, maxPages = MAX_VISUAL_PAGES) {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     const numericLimit = Number.isFinite(maxPages) ? Math.floor(maxPages) : MAX_VISUAL_PAGES;
@@ -892,6 +1108,14 @@
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
     const warnings = [];
     if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u89C6\u89C9\u5FEB\u7167\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
+    const collectedText = collectVisualText(document2, options);
+    const visualText = layoutVisualTextRuns(collectedText.runs, plan.slices, width);
+    if (collectedText.truncated || visualText.truncated) {
+      warnings.push("\u53EF\u89C1\u6587\u5B57\u8FC7\u591A\u6216\u5750\u6807\u4E0D\u53D7\u652F\u6301\uFF0C\u53EF\u9009\u62E9\u6587\u672C\u5C42\u5DF2\u6309\u4E0A\u9650\u622A\u65AD\uFF1B\u89C6\u89C9\u9875\u9762\u4E0D\u53D7\u5F71\u54CD");
+    }
+    if (collectedText.hasVisibleText && collectedText.runs.length === 0) {
+      warnings.push("\u672A\u80FD\u8BFB\u53D6\u53EF\u89C1\u6587\u5B57\u5750\u6807\uFF0C\u5F53\u524D PDF \u53EF\u80FD\u6CA1\u6709\u53EF\u9009\u62E9\u6587\u672C");
+    }
     const cloned = cloneVisual(document2, width, height, options);
     await inlineResources(cloned, options, warnings);
     if (!cloned.xml) throw new Error("VISUAL_RENDER_FAILED");
@@ -920,7 +1144,14 @@
         if (totalCharacters > MAX_TOTAL_IMAGE_CHARS) throw new Error("TOO_LARGE");
         const ref = `img://visual-${index}`;
         resources[ref] = resource;
-        pages.push({ blocks: [{ type: "image", ref, widthHint: 499 }] });
+        pages.push({ blocks: [{
+          type: "image",
+          ref,
+          widthHint: 499,
+          sourceWidth: width,
+          sourceHeight: plan.slices[index].height,
+          textRuns: visualText.slices[index]
+        }] });
         (_a = options.onProgress) == null ? void 0 : _a.call(options, index + 1, plan.slices.length, "pages");
       } finally {
         canvas.width = 1;
@@ -1272,7 +1503,7 @@
       if (!this.running) return;
       this.cancelRequested = true;
       this.button.disabled = true;
-      this.status("\u6B63\u5728\u53D6\u6D88\u5E76\u6E05\u7406\u2026");
+      this.status("\u5DF2\u53D6\u6D88\u5E76\u6E05\u7406\u2026");
       await this.cancelRemote();
     }
     async cancelRemote() {
