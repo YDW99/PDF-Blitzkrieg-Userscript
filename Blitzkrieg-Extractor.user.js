@@ -401,6 +401,7 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
   function heightOf(document2) {
+    var _a, _b;
     return Math.max(((_a = document2.documentElement) == null ? void 0 : _a.scrollHeight) || 0, ((_b = document2.body) == null ? void 0 : _b.scrollHeight) || 0);
   }
   function placeholder2(source) {
@@ -1503,7 +1504,7 @@
       if (!this.running) return;
       this.cancelRequested = true;
       this.button.disabled = true;
-      this.status("\u5DF2\u53D6\u6D88\u5E76\u6E05\u7406\u2026");
+      this.status("\u6B63\u5728\u53D6\u6D88\u5E76\u6E05\u7406\u2026");
       await this.cancelRemote();
     }
     async cancelRemote() {
