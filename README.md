@@ -1,60 +1,81 @@
 # PDF Blitzkrieg Extractor
 
-PDF Blitzkrieg v0.2.0 油猴脚本的公开安装分发仓库。本仓库只发布脚本与安装说明，不包含私有项目源码、APK、验收记录、构建缓存或任何令牌。
+PDF Blitzkrieg Extractor **v0.3.0** 油猴脚本的公开安装分发仓库。本公开仓只发布油猴脚本和安装说明，不含私有源码、APK、验收记录、构建缓存或任何令牌。配套 App 版本为 **v0.3.0（versionCode 9）**。
 
-## 在 X 浏览器中安装或更新
+## 在 X 浏览器中安装
 
-1. 备份需要保留的数据，删除此前以“普通用户脚本”方式添加的旧版 PDF Blitzkrieg Extractor，或在脚本管理器中确认可以更新现有脚本。
-2. 在 X 浏览器地址栏打开下面的完整脚本 URL：
+**App 和脚本必须同时更新到 v0.3.0**，不能将 v0.3.0 脚本与旧版 App 混用。
 
-   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@da8498f3c1dca07648495c11c2ca62c93896c093/Blitzkrieg-Extractor.user.js
+1. 先备份 App 中需要保留的数据与设置，并按下一节的签名说明卸载旧 debug 版 App、安装 v0.3.0 App。
+2. 在 X 浏览器中确认已启用油猴脚本扩展；如果此前以“普通用户脚本”方式添加过旧版 PDF Blitzkrieg Extractor，请先移除旧版或在脚本管理器中替换为下面的固定版本。
+3. 在 X 浏览器地址栏打开下面的 **jsDelivr 固定提交安装地址（优先）**：
 
-   这是已逐字节核验的固定提交地址；`@main` CDN 可能因缓存继续返回旧版，不作为本次安装入口。
-3. 当浏览器提示“发现油猴脚本”时选择安装或更新。
-4. 进入“设置 → 用户脚本”，确认 PDF Blitzkrieg Extractor 已启用，且版本为 0.2.0。
-5. 同时安装 PDF Blitzkrieg App v0.2.0（versionCode 8）。打开 App，再刷新目标网页并点击“生成 PDF”。APK 不在本公开仓库中分发。
+   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@3536197e4adf41e7b3ca255d4e29a17d74e7a730/Blitzkrieg-Extractor.user.js
 
-**App 与脚本必须同时更新到 v0.2.0。** 当前 debug APK 的调试证书 SHA-256 为 `c0fcb58d59f1f0fef2364309fb2796857afed59e0c2a9a1aa65e7fe74675d5f3`，与 v0.1.6、v0.1.5 的 debug 签名均不同。安装前必须备份并卸载旧 debug 版，不能覆盖安装。
+4. 当浏览器提示“发现油猴脚本”时选择安装或更新；随后进入脚本管理器，确认 **PDF Blitzkrieg Extractor** 已启用且版本为 **0.3.0**。
+5. 如果 jsDelivr 在当前网络不可用，可改用下面的 **GitHub Raw 固定提交备用地址**：
 
-脚本兼容直接提供的 `GM_xmlhttpRequest`、`GM_getValue`、`GM_setValue` 词法绑定，也兼容现代 `GM.xmlHttpRequest`；没有 GM 网络 API 时会尝试标准 `fetch`，没有 GM 存储时使用会话内存，令牌不会写入页面可见的 `localStorage`。
+   https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/3536197e4adf41e7b3ca255d4e29a17d74e7a730/Blitzkrieg-Extractor.user.js
 
-## 三种布局模式
+   两个地址都固定到同一个已逐字节核验的脚本提交，不使用浮动分支地址，以免 CDN 缓存返回旧版。
+6. 打开 PDF Blitzkrieg App，在浏览器中刷新目标网页并点击“生成 PDF”。首次连接如提示令牌不匹配，可在油猴菜单“设置本地桥令牌”中粘贴 App 内显示的令牌。APK 不在本公开仓分发。
 
-- **元素保真布局（默认）**：按浏览器 DOM 顺序保留独立文本、普通图片、图标、卡片背景、边框和相对坐标。文本由 Android 输出为真实 PDF 文本对象，可选择、搜索和复制；普通图片保持独立资源；可安全拆分的背景与边框由原生绘制。只有 SVG、canvas、复杂背景等不能安全拆分的局部内容才会按单个元素栅格化，不会默认把整页变成截图。
-- **整页快照（兼容模式）**：仅在用户显式选择时启用旧视觉路径，页面主体是位图并带文本层，适合确实无法拆分的复杂页面，不应与默认元素保真模式混淆。
-- **正文重排（文章模式）**：主动选择可读正文排版，不保留网页原版布局。
+## App 版本与 debug 签名（不可覆盖安装）
 
-结构化路径失败时会显示明确警告并降级为正文重排，不会静默退回整页快照。隐藏文本不会进入结构化工单；跨页文本按行中心只归属一页，跨页图片保留完整源几何并由 Android 页面裁剪。复杂嵌入内容、字体、跨域资源、登录墙、无限列表和浏览器安全策略仍可能造成局部差异或连接失败。
+本次 v0.3.0 debug APK 的调试证书 SHA-256 为：
 
-## 连接、权限与安全边界
+`99d340dbe5b8b3eb2f2b1a0be54ca173eea140241ab68ddefdac8b602f1ac48d`
 
-本地桥仅绑定并连接 `127.0.0.1`。App 不会根据 `sourceUrl` 重抓网页；DOM、CSS、字体、图片和会话状态由浏览器侧提供。桥令牌在 App 侧使用常量时间比较；请求正文上限 50 MiB，单图上限 5 MiB，不记录请求正文，零遥测。
+它与 v0.2.0 的 debug 证书 SHA-256（`c0fcb58d59f1f0fef2364309fb2796857afed59e0c2a9a1aa65e7fe74675d5f3`）不同，也与 v0.1.6／v0.1.5 的 debug 签名不同。**安装前必须先备份并卸载旧 debug 版，不能直接覆盖安装。** 卸载会清除该 App 的本地数据，请先确认备份完成。
 
-`fetch` 回退仍受浏览器 CORS、HTTPS 混合内容和私有网络访问策略限制，不能保证所有 X 浏览器版本都可用。如果仍提示“请启用油猴脚本及 GM 请求权限”或无法连接本地桥，请确认脚本已启用、App 已打开且二者版本配套；该提示本身不再被当作宿主完全没有 GM API 的证明。
+使用 adb 的示例（将 `<包名>` 替换为实际应用包名，并确认本地 APK 来源可信）：
 
-脚本包含 `@connect *`，用于读取当前网页引用的跨域图片，授权范围较宽。只安装你信任来源的脚本。
+```sh
+adb uninstall <包名>
+adb install /path/to/app-debug.apk
+```
 
-## 备用原始地址
+## 三种布局模式与打印选项
 
-https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/da8498f3c1dca07648495c11c2ca62c93896c093/Blitzkrieg-Extractor.user.js
+通过油猴菜单命令切换布局模式：
 
-部分网络可能无法直接访问 GitHub Raw，优先使用上面的固定提交 CDN 地址。
+- **元素保真布局（默认）**：使用 **Contract v3**，按浏览器 DOM 顺序输出独立文本、独立图片和矩形装饰，并输出**不可见的 URI／GoTo 链接注解**（支持安全的 HTTP/HTTPS 外链与页内目标跳转）。它**不默认把整页截图**，也**不绘制可见的链接按钮**。只有 SVG、canvas、复杂背景等无法安全拆分的局部内容，才会按独立局部元素栅格化保留。隐藏文本不进入结构化输出，跨页文本与元素按页面几何切分。
+- **整页快照（显式兼容）**：仅在用户显式选择时启用旧视觉兼容路径，页面主体是位图并带可选文本层，用于确实难以拆分的复杂页面。
+- **正文重排**：主动选择可读正文排版，不保留网页原版布局。
+
+**失败降级规则**：结构化（元素保真）路径失败时，只降级为**正文重排**并给出明确警告，不会静默退回整页截图；用户主动选择的整页快照若提取失败，同样会警告并降级为正文重排。字体、跨域资源、登录墙、无限滚动或浏览器安全策略仍可能造成局部差异。
+
+### 新增打印选项
+
+在油猴菜单“打印选项（纸张／方向／边距／页范围）”中可设置：
+
+- **纸张**：A4（默认）或 Letter；
+- **方向**：纵向（默认）或横向；
+- **边距**：默认（四边各 48 pt）、无（0 pt）或自定义 `top,right,bottom,left`（每项 0–144 pt）；
+- **最终物理页范围**：默认 `all`（全部页），也可输入如 `1-3,5` 的页码与区间组合，作用于最终生成的物理 PDF 页面。
+
+## 连接、权限与隐私边界
+
+- 本地桥只绑定并连接 **`127.0.0.1`**（脚本探测本机 47500–47510 端口），令牌由 App 侧使用**常量时间比较**校验；脚本不把令牌写入页面可见的 `localStorage`。
+- App **不会根据 `sourceUrl` 重新抓取网页**；DOM、CSS、图片和会话状态由浏览器侧提供给本地桥。
+- 桥请求**不记录正文**，**零遥测**。请求正文上限 **50 MiB**，单张图片上限 **5 MiB**。
+- 脚本声明 `@connect *`，用于读取当前网页引用的**跨域图片**，授权范围较宽。请只安装来自你信任来源的脚本。
+- **GM 新旧 API 与回退限制**：脚本优先使用直接提供的旧版 `GM_xmlhttpRequest` 词法绑定，也兼容现代 `GM.xmlHttpRequest`；存储优先使用 `GM_getValue`／`GM_setValue`。没有 GM 存储时回退到**会话内存**，刷新或重开页面后内存设置与令牌可能丢失；没有 GM 网络 API 时尝试标准 **`fetch`**，但 `fetch` 回退受浏览器 CORS、HTTPS 混合内容和私有网络访问（Private Network Access）策略限制，不能保证在所有 X 浏览器版本中连上本地桥。若提示无法连接或请求权限不足，请确认脚本已启用、App 已打开且 App 与脚本均为 v0.3.0。
 
 ## 文件校验
 
-- 版本：0.2.0
-- 配套 App：v0.2.0／versionCode 8
-- 文件大小：94,195 字节
-- SHA-256：`b10d6cf9aaad1154699bf5049f5a6544b6cda853b4cce869c803357796cc8ec0`
-- Git blob：`669ecbb4eec70d0ad9962bb76f1cc03797823dd4`
-- 固定脚本提交：`da8498f3c1dca07648495c11c2ca62c93896c093`
+- 版本：`0.3.0`
+- 配套 App：`v0.3.0`／`versionCode 9`
+- 文件大小：`111,373` 字节
+- SHA-256：`5f97420adb895831e53b0a135cc4f8001be9a1330343f37a517988bc133ac21b`
+- Git blob：`e1592d4677f00b2b7c991acfd86a31cbd32b4fc6`
+- 固定脚本提交：`3536197e4adf41e7b3ca255d4e29a17d74e7a730`
 
-以上大小和哈希已通过 GitHub 独立回读，以及固定提交 Raw 与 jsDelivr CDN 下载逐字节核验。后续 README 提交不会改变脚本固定提交及其内容寻址。
+以上值均已通过 **GitHub 固定提交 `get_file_contents` 回读**（blob 与大小一致），以及 **jsDelivr 与 GitHub Raw 固定提交地址下载**（大小、SHA-256 与本地逐字节比对一致）核验。后续 README 提交不会改变该固定脚本提交的内容寻址。
 
 ## 验证边界
 
-v0.2.0 已通过 38 项脚本回归、真实桌面 Chromium 结构化元素验收，以及默认元素保真／显式整页快照／主动正文／警告降级工作流。结构化验收确认独立文本、普通图片、SVG 图标、canvas 与复杂背景局部回退、隐藏文本排除、DOM 顺序和跨页图片几何；工作流中的桥为 mock HTTP 桥，不是 Android 设备证明。
-
-Android debug APK、Core 测试 APK 和 App 测试 APK 已完成真实干净构建。新增的真实 Android `PdfDocument` v2 instrumentation 仅完成编译，尚未在设备或模拟器执行；`structured-elements.pdf` 尚未生成。Robolectric `ShadowCanvas` 只验证 Canvas 操作历史，不等于真实像素光栅化或 PDF 阅读器选择验证。
-
-真实 X 浏览器、真实 Tampermonkey、真实 Android v2 PDF 内容流、独立图片 XObject、文本提取和真实 PDF 阅读器选择验证均未执行。不得把上述本地 Chromium、JVM、构建或静态 APK 检查当作这些未执行项目的通过证明。
+- 本脚本已通过类型检查与 **85 项回归（85/85）**；本地桌面 Chromium 的 Contract v3 独立元素、跨页几何、隐藏文本排除与 DOM 顺序检查通过。工作流测试中的桥为 **mock HTTP**，不是 Android 设备或真实本地桥证明。
+- 配套 Android APK 已完成干净构建，以及严格的本地构建产物、签名、包信息和内嵌脚本一致性检查；但 **v0.3.0 的设备 instrumentation 仅在编译层面验证**，尚未在设备或模拟器上执行。
+- **以下项目均未执行**：真实 X 浏览器安装与运行、真实 Tampermonkey 环境、真机 v0.3 PDF 生成、真实 PDF 阅读器中的文本选择／链接导航，以及与 Android Edge（或系统打印）的同条件性能对比。**不声称性能超越系统打印。**
+- 已知低优先级未处理项：**URI 嵌入凭据（embedded credentials）**与**链接 description 中的控制字符**。请勿在含敏感凭据的 URL 页面或不可信页面上忽视链接目标检查。
