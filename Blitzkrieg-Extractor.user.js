@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.2.0
+// @version      0.3.0
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -147,7 +147,7 @@
   async function healthy(port) {
     try {
       const result = await jsonRequest(port, "GET", "/v1/health", "", void 0, 700);
-      return result.status === 200 && result.body.ok === true && Array.isArray(result.body.contractVersions) && result.body.contractVersions.includes(1) && result.body.contractVersions.includes(2);
+      return result.status === 200 && result.body.ok === true && Array.isArray(result.body.contractVersions) && result.body.contractVersions.includes(1) && result.body.contractVersions.includes(2) && result.body.contractVersions.includes(3);
     } catch (e) {
       return false;
     }
@@ -804,11 +804,12 @@
     }
     return { slices: output, truncated };
   }
-  function planVisualSlices(width, height, boundaries, maxPages = MAX_VISUAL_PAGES) {
+  function planVisualSlices(width, height, boundaries, maxPages = MAX_VISUAL_PAGES, ratio = PDF_CONTENT_RATIO) {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 16 || height < 1) throw new Error("EMPTY_PAGE");
+    if (!Number.isFinite(ratio) || ratio <= 0) throw new Error("EMPTY_PAGE");
     const numericLimit = Number.isFinite(maxPages) ? Math.floor(maxPages) : MAX_VISUAL_PAGES;
     const limit = Math.max(1, Math.min(MAX_VISUAL_PAGES, numericLimit));
-    const idealHeight = width * PDF_CONTENT_RATIO;
+    const idealHeight = width * ratio;
     const sorted = Array.from(new Set(boundaries.filter((value) => Number.isFinite(value) && value > 0 && value < height).map((value) => Math.round(value)))).sort((a, b) => a - b);
     const slices = [];
     let top = 0;
@@ -843,12 +844,12 @@
     var _a;
     if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
   }
-  function boundariesOf(document2, width) {
+  function boundariesOf(document2, width, ratio = PDF_CONTENT_RATIO) {
     const view = document2.defaultView;
     if (!view || !document2.body) return [];
     const scrollY = view.scrollY || 0;
     const result = [];
-    const maximumElementHeight = width * PDF_CONTENT_RATIO * 1.1;
+    const maximumElementHeight = width * ratio * 1.1;
     for (const element of Array.from(document2.body.querySelectorAll("*"))) {
       if (element.matches(OWN_UI) || element.closest(OWN_UI)) continue;
       if (/^(IMG|PICTURE|VIDEO|CANVAS|SVG|H[1-6]|P|SPAN|SMALL|TIME|STRONG|EM|B|I)$/.test(element.tagName)) continue;
@@ -1209,7 +1210,7 @@
     if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
     checkpoint(options);
-    const plan = planVisualSlices(width, height, boundariesOf(document2, width), options.maxPages);
+    const plan = planVisualSlices(width, height, boundariesOf(document2, width), options.maxPages, options.contentRatio);
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
     const warnings = [];
     if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u89C6\u89C9\u5FEB\u7167\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
@@ -1286,6 +1287,11 @@
   var MAX_STRUCTURED_JSON_BYTES = 6 * 1024 * 1024;
   var MAX_LOCAL_FALLBACKS = 300;
   var MAX_TOTAL_IMAGE_CHARS2 = 44 * 1024 * 1024;
+  var MAX_STRUCTURED_LINKS = 1e4;
+  var MAX_STRUCTURED_FRAGMENTS = 3e4;
+  var MAX_LINK_FRAGMENTS_PER_LINK = 64;
+  var MAX_STRUCTURED_DESTINATIONS = 5e3;
+  var MAX_LINK_URI_CHARS = 8192;
   var OWN_UI2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
   function rounded2(value) {
     return Math.round(value * 1e3) / 1e3;
@@ -1347,6 +1353,163 @@
     }
     return { pages, truncated };
   }
+  function layoutStructuredLinks(captured, capturedDestinations, slices, sourceWidth) {
+    const links = slices.map(() => []);
+    const destinations = slices.map(() => []);
+    let truncated = false;
+    let linkCount = 0;
+    let fragmentCount = 0;
+    for (const link of captured) {
+      const fragments = slices.map(() => []);
+      for (const fragment of link.fragments) {
+        for (let index = 0; index < slices.length; index++) {
+          const slice = slices[index];
+          const left = Math.max(0, fragment.x);
+          const right = Math.min(sourceWidth, fragment.x + fragment.width);
+          const top = Math.max(slice.top, fragment.y);
+          const bottom = Math.min(slice.top + slice.height, fragment.y + fragment.height);
+          if (right - left <= 0 || bottom - top <= 0) continue;
+          if (fragments[index].length >= MAX_LINK_FRAGMENTS_PER_LINK || fragmentCount >= MAX_STRUCTURED_FRAGMENTS) {
+            truncated = true;
+            continue;
+          }
+          fragments[index].push({
+            x: rounded2(left),
+            y: rounded2(top - slice.top),
+            width: rounded2(right - left),
+            height: rounded2(bottom - top)
+          });
+          fragmentCount++;
+        }
+      }
+      fragments.forEach((items, index) => {
+        if (!items.length) return;
+        if (linkCount >= MAX_STRUCTURED_LINKS) {
+          truncated = true;
+          return;
+        }
+        links[index].push({ fragments: items, action: link.action, description: link.description });
+        linkCount++;
+      });
+    }
+    for (const destination of capturedDestinations) {
+      if (destinations.flat().length >= MAX_STRUCTURED_DESTINATIONS) {
+        truncated = true;
+        break;
+      }
+      let index = slices.findIndex((slice) => destination.y >= slice.top && destination.y < slice.top + slice.height);
+      if (index < 0) index = destination.y < 0 ? 0 : slices.length - 1;
+      if (index < 0) continue;
+      const y = Math.max(0, Math.min(slices[index].height, destination.y - slices[index].top));
+      destinations[index].push({ id: destination.id, y: rounded2(y) });
+    }
+    return { links, destinations, truncated };
+  }
+  function withoutHash(url) {
+    const copy = new URL(url.href);
+    copy.hash = "";
+    return copy.href;
+  }
+  function collectStructuredLinks(document2, view, sourceWidth, sourceHeight, options = {}) {
+    var _a, _b;
+    const links = [];
+    const destinations = [];
+    const destinationTargets = /* @__PURE__ */ new Map();
+    let skipped = 0;
+    let truncated = false;
+    let fragments = 0;
+    const documentUrl = new URL(((_a = document2.location) == null ? void 0 : _a.href) || document2.baseURI);
+    const anchors = Array.from(document2.querySelectorAll("a[href]"));
+    for (const item of anchors) {
+      checkpoint2(options);
+      const anchor = item;
+      if (!visibleTextParent(anchor, view) || anchor.matches(OWN_UI2) || anchor.closest(OWN_UI2)) continue;
+      if (links.length >= MAX_STRUCTURED_LINKS || fragments >= MAX_STRUCTURED_FRAGMENTS) {
+        truncated = true;
+        break;
+      }
+      try {
+        const raw = ((_b = anchor.getAttribute("href")) == null ? void 0 : _b.trim()) || "";
+        if (!raw || Array.from(raw).some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127)) {
+          skipped++;
+          continue;
+        }
+        const url = new URL(raw, document2.baseURI);
+        let action;
+        if (url.hash.length > 1 && withoutHash(url) === withoutHash(documentUrl)) {
+          let id;
+          try {
+            id = decodeURIComponent(url.hash.slice(1));
+          } catch (e) {
+            skipped++;
+            continue;
+          }
+          const target = document2.getElementById(id) || Array.from(document2.getElementsByName(id))[0];
+          if (!target || !visibleTextParent(target, view)) {
+            skipped++;
+            continue;
+          }
+          let destination = destinationTargets.get(target);
+          if (!destination) {
+            if (destinations.length >= MAX_STRUCTURED_DESTINATIONS) {
+              truncated = true;
+              skipped++;
+              continue;
+            }
+            const targetRect = target.getBoundingClientRect();
+            if (!Number.isFinite(targetRect.top)) {
+              skipped++;
+              continue;
+            }
+            destination = `dest-${destinationTargets.size}`;
+            destinationTargets.set(target, destination);
+            destinations.push({
+              id: destination,
+              y: rounded2(Math.max(0, Math.min(sourceHeight, targetRect.top + view.scrollY)))
+            });
+          }
+          action = { type: "goto", destination };
+        } else {
+          if (!["http:", "https:"].includes(url.protocol) || url.href.length > MAX_LINK_URI_CHARS) {
+            skipped++;
+            continue;
+          }
+          action = { type: "uri", uri: url.href };
+        }
+        const clientRects = typeof anchor.getClientRects === "function" ? Array.from(anchor.getClientRects()) : [];
+        const rectangles = clientRects.length ? clientRects : [anchor.getBoundingClientRect()];
+        const lineFragments = [];
+        for (const rectangle of rectangles) {
+          const x = rectangle.left + view.scrollX;
+          const y = rectangle.top + view.scrollY;
+          if (![x, y, rectangle.width, rectangle.height].every(Number.isFinite) || rectangle.width <= 0 || rectangle.height <= 0 || x >= sourceWidth || x + rectangle.width <= 0 || y >= sourceHeight || y + rectangle.height <= 0) continue;
+          if (lineFragments.length >= MAX_LINK_FRAGMENTS_PER_LINK || fragments >= MAX_STRUCTURED_FRAGMENTS) {
+            truncated = true;
+            break;
+          }
+          lineFragments.push({
+            x: rounded2(x),
+            y: rounded2(y),
+            width: rounded2(rectangle.width),
+            height: rounded2(rectangle.height)
+          });
+          fragments++;
+        }
+        if (!lineFragments.length) {
+          skipped++;
+          continue;
+        }
+        links.push({
+          fragments: lineFragments,
+          action,
+          description: (anchor.getAttribute("aria-label") || anchor.textContent || "").trim().slice(0, 500)
+        });
+      } catch (e) {
+        skipped++;
+      }
+    }
+    return { links, destinations, skipped, truncated };
+  }
   function androidColor(value) {
     const input = value.trim().toLowerCase();
     if (!input || input === "transparent") return null;
@@ -1357,7 +1520,7 @@
     }
     const hex = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(input);
     if (hex) return hex[2] ? `#${hex[2]}${hex[1]}`.toUpperCase() : `#${hex[1]}`.toUpperCase();
-    const rgb = /^rgba?\(\s*([^)]*)\)$/.exec(input);
+    const rgb = /^rgba?\(\s*([^)]*)\)$/i.exec(input);
     if (!rgb) return null;
     const parts = rgb[1].split(/[\s,\/]+/).filter(Boolean);
     if (parts.length < 3) return null;
@@ -1428,7 +1591,7 @@
     const height = Math.ceil(Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY));
     if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
-    const plan = planVisualSlices(width, height, boundariesOf(document2, width), options.maxPages || MAX_STRUCTURED_PAGES);
+    const plan = planVisualSlices(width, height, boundariesOf(document2, width, options.contentRatio), options.maxPages || MAX_STRUCTURED_PAGES, options.contentRatio);
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
     const warnings = [];
     if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u7ED3\u6784\u5316\u5143\u7D20\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
@@ -1613,7 +1776,11 @@
     const finalElements = records.filter((item) => !(item.element.type === "image" && failedRefs.has(item.element.ref))).sort((a, b) => a.order - b.order).map((item) => item.element);
     if (!finalElements.length) throw new Error("EMPTY_PAGE");
     const laidOut = layoutStructuredElements(finalElements, plan.slices, width);
+    const collectedLinks = collectStructuredLinks(document2, view, width, height, options);
+    const linkLayout = layoutStructuredLinks(collectedLinks.links, collectedLinks.destinations, plan.slices, width);
     if (truncatedText || laidOut.truncated) warnings.push("\u53EF\u89C1\u5143\u7D20\u8FC7\u591A\u6216\u5750\u6807\u4E0D\u53D7\u652F\u6301\uFF0C\u7ED3\u6784\u5316\u5185\u5BB9\u5DF2\u6309\u5B89\u5168\u4E0A\u9650\u622A\u65AD");
+    if (collectedLinks.skipped) warnings.push(`${collectedLinks.skipped} \u4E2A\u65E0\u6548\u3001\u4E0D\u53EF\u89C1\u6216\u4E0D\u5B89\u5168\u7684\u94FE\u63A5\u5DF2\u8DF3\u8FC7`);
+    if (collectedLinks.truncated || linkLayout.truncated) warnings.push("\u94FE\u63A5\u6216\u5185\u90E8\u76EE\u6807\u8D85\u8FC7\u5B89\u5168\u4E0A\u9650\uFF0C\u5DF2\u6309\u987A\u5E8F\u622A\u65AD");
     if (failedFallbacks) warnings.push(`${failedFallbacks} \u4E2A\u72EC\u7ACB\u56FE\u6807\u6216\u5C40\u90E8\u964D\u7EA7\u533A\u57DF\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u5DF2\u8DF3\u8FC7`);
     if (complexFallbacks) warnings.push(`${complexFallbacks} \u5904\u753B\u5E03\u6216\u590D\u6742\u80CC\u666F\u5DF2\u6309\u72EC\u7ACB\u5C40\u90E8\u56FE\u50CF\u4FDD\u7559\uFF0C\u672A\u751F\u6210\u6574\u9875\u622A\u56FE`);
     if (fallbackOverflow) warnings.push(`${fallbackOverflow} \u5904\u5C40\u90E8\u964D\u7EA7\u5185\u5BB9\u8D85\u8FC7\u6570\u91CF\u4E0A\u9650\uFF0C\u5DF2\u8DF3\u8FC7`);
@@ -1621,7 +1788,7 @@
     return {
       contract: {
         contract: "pdf-blitzkrieg/page-content",
-        version: 2,
+        version: 3,
         meta: {
           title: document2.title.trim().slice(0, 300) || "Untitled",
           sourceUrl,
@@ -1632,13 +1799,166 @@
           type: "layout",
           sourceWidth: width,
           sourceHeight: plan.slices[index].height,
-          elements
+          elements,
+          links: linkLayout.links[index],
+          destinations: linkLayout.destinations[index]
         }] })),
         resources
       },
       images,
       warnings
     };
+  }
+
+  // src/print-options.ts
+  var A4_WIDTH = 595;
+  var A4_HEIGHT = 842;
+  var LETTER_WIDTH = 612;
+  var LETTER_HEIGHT = 792;
+  var DEFAULT_PAPER = "a4";
+  var DEFAULT_ORIENTATION = "portrait";
+  var DEFAULT_MARGINS = { top: 48, right: 48, bottom: 48, left: 48 };
+  var DEFAULT_PAGE_RANGE = "all";
+  var DEFAULT_RATIO = 746 / 499;
+  function paperDimensions(paper, orientation) {
+    const isA4 = paper === "a4";
+    const w = isA4 ? A4_WIDTH : LETTER_WIDTH;
+    const h = isA4 ? A4_HEIGHT : LETTER_HEIGHT;
+    return orientation === "landscape" ? { width: h, height: w } : { width: w, height: h };
+  }
+  function computeContentGeometry(print) {
+    const { width: pageWidth, height: pageHeight } = paperDimensions(print.paper, print.orientation);
+    const left = print.margins.left;
+    const right = print.margins.right;
+    const top = print.margins.top;
+    const bottom = print.margins.bottom;
+    const contentLeft = left;
+    const contentTop = top;
+    const contentRight = pageWidth - right;
+    const contentBottom = pageHeight - Math.max(bottom, 28);
+    const contentWidth = contentRight - contentLeft;
+    const contentHeight = contentBottom - contentTop;
+    return {
+      contentLeft,
+      contentTop,
+      contentRight,
+      contentBottom,
+      contentWidth,
+      contentHeight,
+      contentRatio: contentHeight / contentWidth
+    };
+  }
+  function isValidMargin(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 144;
+  }
+  function validatePageRange(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "all") return "all";
+    const parts = trimmed.split(",").map((p) => p.trim());
+    if (parts.some((p) => p === "")) throw new Error("\u9875\u8303\u56F4\u5305\u542B\u7A7A\u6BB5");
+    if (parts.length > 100) throw new Error("\u9875\u8303\u56F4\u6BB5\u6570\u8FC7\u591A\uFF08\u6700\u591A 100 \u6BB5\uFF09");
+    const intervals = [];
+    for (const part of parts) {
+      if (/^\d+$/.test(part)) {
+        const page = Number(part);
+        if (page === 0 || page > 1e5) throw new Error(`\u9875\u7801 ${page} \u8D85\u51FA\u8303\u56F4`);
+        intervals.push([page, page]);
+      } else if (/^\d+-\d+$/.test(part)) {
+        const [aStr, bStr] = part.split("-");
+        const a = Number(aStr);
+        const b = Number(bStr);
+        if (a === 0 || b === 0 || a > 1e5 || b > 1e5) throw new Error("\u9875\u7801\u8D85\u51FA\u8303\u56F4");
+        if (a > b) throw new Error("\u9875\u8303\u56F4\u4E0D\u80FD\u9006\u5E8F");
+        intervals.push([a, b]);
+      } else {
+        throw new Error(`\u9875\u8303\u56F4\u683C\u5F0F\u65E0\u6548\uFF1A${part}`);
+      }
+    }
+    intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const merged = [];
+    for (const [start, end] of intervals) {
+      const last = merged[last.length - 1];
+      if (last && start <= last[1] + 1) {
+        last[1] = Math.max(last[1], end);
+      } else {
+        merged.push([start, end]);
+      }
+    }
+    return merged.map(([s, e]) => s === e ? String(s) : `${s}-${e}`).join(",");
+  }
+  function validatePrintOptions(input) {
+    let paper;
+    if (input.paper === void 0) {
+      paper = DEFAULT_PAPER;
+    } else if (input.paper === "a4" || input.paper === "letter") {
+      paper = input.paper;
+    } else {
+      throw new Error("\u7EB8\u5F20\u5FC5\u987B\u662F a4 \u6216 letter");
+    }
+    let orientation;
+    if (input.orientation === void 0) {
+      orientation = DEFAULT_ORIENTATION;
+    } else if (input.orientation === "portrait" || input.orientation === "landscape") {
+      orientation = input.orientation;
+    } else {
+      throw new Error("\u65B9\u5411\u5FC5\u987B\u662F portrait \u6216 landscape");
+    }
+    let margins;
+    if (input.margins === void 0) {
+      margins = __spreadValues({}, DEFAULT_MARGINS);
+    } else if (input.margins && typeof input.margins === "object") {
+      const m = input.margins;
+      const top = m.top;
+      const right = m.right;
+      const bottom = m.bottom;
+      const left = m.left;
+      if (!isValidMargin(top) || !isValidMargin(right) || !isValidMargin(bottom) || !isValidMargin(left)) {
+        throw new Error("\u8FB9\u8DDD\u5FC5\u987B\u662F 0\u2013144 pt \u4E4B\u95F4\u7684\u56DB\u4E2A\u6570\u503C");
+      }
+      margins = { top, right, bottom, left };
+    } else {
+      throw new Error("\u8FB9\u8DDD\u683C\u5F0F\u65E0\u6548");
+    }
+    const pageRange = input.pageRange === void 0 ? DEFAULT_PAGE_RANGE : validatePageRange(input.pageRange);
+    const result = { paper, orientation, margins, pageRange };
+    const geometry = computeContentGeometry(result);
+    if (geometry.contentWidth < 72 || geometry.contentHeight < 72) {
+      throw new Error(`\u5185\u5BB9\u533A\u57DF ${Math.round(geometry.contentWidth)}\xD7${Math.round(geometry.contentHeight)} \u8FC7\u5C0F\uFF08\u81F3\u5C11 72\xD772 pt\uFF09`);
+    }
+    return result;
+  }
+  function printOptionsFromStorage(readValue2) {
+    const rawPaper = readValue2("printPaper", "");
+    const rawOrientation = readValue2("printOrientation", "");
+    const rawMargins = readValue2("printMargins", "");
+    const rawPageRange = readValue2("printPageRange", "");
+    const partial = {};
+    if (rawPaper) partial.paper = rawPaper;
+    if (rawOrientation) partial.orientation = rawOrientation;
+    if (rawPageRange) partial.pageRange = rawPageRange;
+    if (rawMargins === "none") {
+      partial.margins = { top: 0, right: 0, bottom: 0, left: 0 };
+    } else if (rawMargins === "default") {
+      partial.margins = __spreadValues({}, DEFAULT_MARGINS);
+    } else if (rawMargins) {
+      const parts = rawMargins.split(",").map((p) => p.trim());
+      if (parts.length === 4 && parts.every((p) => p !== "")) {
+        const nums = parts.map((p) => Number(p));
+        if (nums.every(isValidMargin)) {
+          partial.margins = { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] };
+        }
+      }
+    }
+    try {
+      return validatePrintOptions(partial);
+    } catch (e) {
+      return validatePrintOptions({});
+    }
+  }
+  function confirmPrintOptions(print) {
+    const geo = computeContentGeometry(print);
+    const marginStr = `${print.margins.top},${print.margins.right},${print.margins.bottom},${print.margins.left}`;
+    return `${print.paper.toUpperCase()} ${print.orientation === "portrait" ? "\u7EB5\u5411" : "\u6A2A\u5411"} \xB7 \u8FB9\u8DDD ${marginStr} pt \xB7 \u5185\u5BB9 ${Math.round(geo.contentWidth)}\xD7${Math.round(geo.contentHeight)} pt \xB7 \u8303\u56F4 ${print.pageRange}`;
   }
 
   // src/main.ts
@@ -1699,6 +2019,40 @@
       GM_registerMenuCommand("\u4F7F\u7528\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", () => {
         writeValue("layoutMode", "article");
         alert("\u5DF2\u9009\u62E9\u6B63\u6587\u91CD\u6392\uFF1A\u9002\u5408\u6587\u7AE0\u9605\u8BFB\uFF0C\u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40");
+      });
+      GM_registerMenuCommand("\u6253\u5370\u9009\u9879\uFF08\u7EB8\u5F20\uFF0F\u65B9\u5411\uFF0F\u8FB9\u8DDD\uFF0F\u9875\u8303\u56F4\uFF09", () => {
+        const paperInput = prompt("\u7EB8\u5F20\uFF1Aa4 \u6216 letter", readValue("printPaper", DEFAULT_PAPER));
+        if (paperInput === null) return;
+        const orientationInput = prompt("\u65B9\u5411\uFF1Aportrait \u6216 landscape", readValue("printOrientation", DEFAULT_ORIENTATION));
+        if (orientationInput === null) return;
+        const marginsInput = prompt("\u8FB9\u8DDD\uFF1Adefault\u3001none \u6216 top,right,bottom,left\uFF08pt\uFF09", readValue("printMargins", "default"));
+        if (marginsInput === null) return;
+        const rangeInput = prompt("\u9875\u8303\u56F4\uFF1Aall \u6216 \u5982 1-3,5", readValue("printPageRange", DEFAULT_PAGE_RANGE));
+        if (rangeInput === null) return;
+        const paper = paperInput.trim().toLowerCase();
+        const orientation = orientationInput.trim().toLowerCase();
+        const mTrim = marginsInput.trim().toLowerCase();
+        const pageRange = rangeInput.trim() || "all";
+        let validated;
+        try {
+          const marginsObj = mTrim === "none" ? { top: 0, right: 0, bottom: 0, left: 0 } : mTrim === "default" ? __spreadValues({}, DEFAULT_MARGINS) : (() => {
+            const parts = mTrim.split(",").map((p) => p.trim());
+            if (parts.length !== 4 || parts.some((p) => p === "")) throw new Error("\u8FB9\u8DDD\u683C\u5F0F\u65E0\u6548\uFF1A\u9700\u8981\u56DB\u4E2A\u7528\u9017\u53F7\u5206\u9694\u7684\u6570\u503C");
+            const nums = parts.map((p) => Number(p));
+            if (nums.some((v) => !Number.isFinite(v) || v < 0 || v > 144)) throw new Error("\u8FB9\u8DDD\u683C\u5F0F\u65E0\u6548\uFF1A\u6BCF\u9879\u5FC5\u987B\u662F 0\u2013144 \u4E4B\u95F4\u7684\u6570\u503C");
+            return { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] };
+          })();
+          validated = validatePrintOptions({ paper, orientation, margins: marginsObj, pageRange });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          alert(`\u8BBE\u7F6E\u65E0\u6548\uFF1A${message}`);
+          return;
+        }
+        writeValue("printPaper", validated.paper);
+        writeValue("printOrientation", validated.orientation);
+        writeValue("printMargins", mTrim === "none" ? "none" : mTrim === "default" ? "default" : marginsInput.trim());
+        writeValue("printPageRange", validated.pageRange);
+        alert(confirmPrintOptions(validated));
       });
     }
     if (!document.getElementById(STYLE_ID)) {
@@ -1783,11 +2137,22 @@
           (async () => {
             await preparePage(document, { shouldCancel });
             this.checkpoint();
+            const print = printOptionsFromStorage(readValue);
+            const ratio = computeContentGeometry(print).contentRatio;
+            const attachPrint = (extracted) => {
+              extracted.contract.meta.print = {
+                paper: print.paper,
+                orientation: print.orientation,
+                margins: __spreadValues({}, print.margins),
+                pageRange: print.pageRange
+              };
+              return extracted;
+            };
             if (layoutMode() === "article") {
               this.status("\u6B63\u5728\u91CD\u6392\u6B63\u6587\u2026");
               const extracted = extractDocument(document);
               if (extracted.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
-              return extracted;
+              return attachPrint(extracted);
             }
             const mode = layoutMode();
             this.status(mode === "structured" ? "\u6B63\u5728\u63D0\u53D6\u72EC\u7ACB\u7F51\u9875\u5143\u7D20\u2026" : "\u6B63\u5728\u4FDD\u7559\u6574\u9875\u89C6\u89C9\u5FEB\u7167\u2026");
@@ -1797,20 +2162,22 @@
                   shouldCancel,
                   onProgress: (completed, total) => {
                     if (this.running && total > 0) this.status(`\u5904\u7406\u72EC\u7ACB\u56FE\u6807\u4E0E\u5C40\u90E8\u5185\u5BB9 ${completed}/${total}\u2026`);
-                  }
+                  },
+                  contentRatio: ratio
                 });
                 if (!structured.contract.pages.length) throw new Error("EMPTY_PAGE");
-                return structured;
+                return attachPrint(structured);
               }
               const visual = await captureVisualDocument(document, {
                 shouldCancel,
                 onProgress: (completed, total, phase) => {
                   if (!this.running) return;
                   this.status(phase === "resources" ? `\u5185\u8054\u89C6\u89C9\u8D44\u6E90 ${completed}/${total}\u2026` : `\u6E32\u67D3\u7F51\u9875\u5207\u7247 ${completed}/${total}\u2026`);
-                }
+                },
+                contentRatio: ratio
               });
               if (!visual.contract.pages.length) throw new Error("EMPTY_PAGE");
-              return visual;
+              return attachPrint(visual);
             } catch (error) {
               const code = error instanceof Error ? error.message : "STRUCTURED_RENDER_FAILED";
               if (code === "CANCELLED" || code === "PAGE_TIMEOUT") throw error;
@@ -1819,7 +2186,7 @@
               const fallback = extractDocument(document);
               fallback.warnings.unshift(mode === "structured" ? `\u5143\u7D20\u4FDD\u771F\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u5E03\u5C40` : `\u6574\u9875\u5FEB\u7167\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40`);
               if (fallback.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
-              return fallback;
+              return attachPrint(fallback);
             }
           })(),
           new Promise((_, reject) => {
@@ -1846,8 +2213,8 @@
           const image = extracted.images[index];
           this.status(`\u5904\u7406\u56FE\u7247 ${Math.min(completed + 1, extracted.images.length)}/${extracted.images.length}\u2026`);
           try {
-            let resource = await imageResource(image, { allowBrowserFormats: extracted.contract.version === 2 });
-            if (extracted.contract.version === 2) resource = await normalizeImageResource(document, resource);
+            let resource = await imageResource(image, { allowBrowserFormats: extracted.contract.version >= 2 });
+            if (extracted.contract.version >= 2) resource = await normalizeImageResource(document, resource);
             this.checkpoint();
             totalCharacters += resource.data.length;
             if (totalCharacters > 44 * 1024 * 1024) throw new Error("TOO_LARGE");
