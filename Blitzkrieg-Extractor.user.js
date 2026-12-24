@@ -1520,7 +1520,7 @@
     }
     const hex = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(input);
     if (hex) return hex[2] ? `#${hex[2]}${hex[1]}`.toUpperCase() : `#${hex[1]}`.toUpperCase();
-    const rgb = /^rgba?\(\s*([^)]*)\)$/i.exec(input);
+    const rgb = /^rgba?\(\s*([^)]*)\)$/.exec(input);
     if (!rgb) return null;
     const parts = rgb[1].split(/[\s,\/]+/).filter(Boolean);
     if (parts.length < 3) return null;
@@ -1877,7 +1877,7 @@
     intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const merged = [];
     for (const [start, end] of intervals) {
-      const last = merged[last.length - 1];
+      const last = merged[merged.length - 1];
       if (last && start <= last[1] + 1) {
         last[1] = Math.max(last[1], end);
       } else {
