@@ -1,15 +1,15 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.3.0
+// @version      0.3.14
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
+// @noframes
 // @grant        GM_xmlhttpRequest
-// @grant        GM_notification
+// @grant        GM.xmlHttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @connect      localhost
 // @connect      127.0.0.1
 // @connect      *
 // @run-at       document-idle
@@ -36,6 +36,18 @@
     return a;
   };
   var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
+  var __objRest = (source, exclude) => {
+    var target = {};
+    for (var prop in source)
+      if (__hasOwnProp.call(source, prop) && exclude.indexOf(prop) < 0)
+        target[prop] = source[prop];
+    if (source != null && __getOwnPropSymbols)
+      for (var prop of __getOwnPropSymbols(source)) {
+        if (exclude.indexOf(prop) < 0 && __propIsEnum.call(source, prop))
+          target[prop] = source[prop];
+      }
+    return target;
+  };
 
   // src/bridge.ts
   var PORTS = Array.from({ length: 11 }, (_, index) => 47500 + index);
@@ -81,14 +93,21 @@
     if (typeof GM_xmlhttpRequest === "function") return (options) => GM_xmlhttpRequest(options);
     const modern = typeof GM !== "undefined" ? GM : void 0;
     if (typeof (modern == null ? void 0 : modern.xmlHttpRequest) === "function") {
-      return (options) => modern.xmlHttpRequest(options);
+      const modernFn = modern.xmlHttpRequest;
+      return (options) => modernFn(options);
     }
     if (typeof fetch === "function") return fetchRequester;
     throw new Error("BRIDGE_API_UNAVAILABLE");
   }
   function rawRequest(options) {
     return new Promise((resolve, reject) => {
-      var _a;
+      const _a = options, { signal: rawSignal } = _a, requestOptions = __objRest(_a, ["signal"]);
+      const signal = rawSignal;
+      const isAborted = () => Boolean(signal && signal.aborted);
+      if (isAborted()) {
+        reject(new Error("CANCELLED"));
+        return;
+      }
       let request;
       try {
         request = requester();
@@ -98,48 +117,108 @@
       }
       let settled = false;
       let abort;
+      let abortWhenReady = false;
       let timer;
+      const removeSignalListener = () => {
+        try {
+          signal == null ? void 0 : signal.removeEventListener("abort", onExternalAbort);
+        } catch (e) {
+        }
+      };
       const finish = (callback) => {
         if (settled) return;
         settled = true;
         if (timer !== void 0) clearTimeout(timer);
+        removeSignalListener();
         callback();
       };
+      function onExternalAbort() {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        removeSignalListener();
+        if (abort) {
+          try {
+            abort();
+          } catch (e) {
+          }
+        } else abortWhenReady = true;
+        reject(new Error("CANCELLED"));
+      }
       const timeoutMs = Number(options.timeout || 0);
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (timer !== void 0) clearTimeout(timer);
+          removeSignalListener();
           try {
             abort == null ? void 0 : abort();
           } catch (e) {
           }
-          finish(() => reject(new Error("TIMEOUT")));
+          reject(new Error("TIMEOUT"));
         }, timeoutMs);
       }
+      if (signal && typeof signal.addEventListener === "function") {
+        try {
+          signal.addEventListener("abort", onExternalAbort, { once: true });
+        } catch (e) {
+        }
+      }
       try {
-        const handle = request(__spreadProps(__spreadValues({}, options), {
+        const handle = request(__spreadProps(__spreadValues({}, requestOptions), {
           onload: (response) => finish(() => resolve(response)),
           onerror: () => finish(() => reject(new Error("NETWORK"))),
           onabort: () => finish(() => reject(new Error("CANCELLED"))),
           ontimeout: () => finish(() => reject(new Error("TIMEOUT")))
         }));
-        abort = (_a = handle == null ? void 0 : handle.abort) == null ? void 0 : _a.bind(handle);
+        if (handle && typeof handle.abort === "function") {
+          abort = handle.abort.bind(handle);
+        }
+        if (abortWhenReady || isAborted()) {
+          if (!settled) onExternalAbort();
+          else if (settled && abortWhenReady) {
+            try {
+              abort == null ? void 0 : abort();
+            } catch (e) {
+            }
+          }
+        }
+        if (handle && typeof handle.then === "function") {
+          Promise.resolve(handle).then(
+            (value) => {
+              if (value && typeof value.status === "number") {
+                finish(() => resolve(value));
+              }
+            },
+            (error) => {
+              const message = error instanceof Error ? `${error.name} ${error.message}` : String(error || "");
+              finish(() => reject(new Error(/timeout|timed\s*out/i.test(message) ? "TIMEOUT" : "NETWORK")));
+            }
+          );
+        }
       } catch (error) {
         finish(() => reject(error instanceof Error ? error : new Error("NETWORK")));
       }
     });
   }
-  async function jsonRequest(port, method, path, token2 = "", body, timeout = 15e3) {
+  async function jsonRequest(port, method, path, token2 = "", body, timeout = 15e3, extra) {
     const started = Date.now();
-    const response = await rawRequest({
+    const response = await rawRequest(__spreadValues({
       method,
       url: `http://127.0.0.1:${port}${path}`,
-      headers: __spreadValues(__spreadValues({}, body ? { "Content-Type": "application/json" } : {}), token2 ? { "X-Blitzkrieg-Token": token2 } : {}),
+      headers: __spreadValues(__spreadValues(__spreadValues({}, body !== void 0 ? { "Content-Type": "application/json; charset=utf-8" } : {}), token2 ? { "X-Blitzkrieg-Token": token2 } : {}), (extra == null ? void 0 : extra.headers) || {}),
       data: body,
       timeout
-    });
+    }, (extra == null ? void 0 : extra.signal) ? { signal: extra.signal } : {}));
     let json = {};
     try {
-      json = JSON.parse(response.responseText || "{}");
+      const parsed = JSON.parse(response.responseText || "{}");
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        json = parsed;
+      } else {
+        console.warn("PDF Blitzkrieg non-object JSON response ignored", String(response.responseText || "").length);
+      }
     } catch (e) {
     }
     return { status: response.status, body: json, durationMs: Date.now() - started };
@@ -164,20 +243,112 @@
     return found;
   }
 
+  // src/image-utils.ts
+  function bestSrcset(value) {
+    if (!value) return "";
+    const candidates = [];
+    const length = value.length;
+    let index = 0;
+    const isSpace = (ch) => /\s/.test(ch);
+    while (index < length) {
+      while (index < length && (isSpace(value[index]) || value[index] === ",")) index++;
+      if (index >= length) break;
+      const start = index;
+      while (index < length && !isSpace(value[index])) index++;
+      let url = value.slice(start, index);
+      if (!url) continue;
+      if (url.endsWith(",")) {
+        url = url.replace(/,+$/, "");
+        if (url) candidates.push({ url, kind: "x", score: 1 });
+        continue;
+      }
+      const descStart = index;
+      let parens = 0;
+      while (index < length) {
+        const ch = value[index];
+        if (ch === "(") parens++;
+        else if (ch === ")" && parens > 0) parens--;
+        else if (ch === "," && parens === 0) break;
+        index++;
+      }
+      const descriptor = value.slice(descStart, index).trim();
+      let kind = "x";
+      let score = 1;
+      if (descriptor) {
+        const match = /^(\d+(?:\.\d+)?)([wx])$/.exec(descriptor);
+        if (!match) continue;
+        score = Number(match[1]);
+        if (!(score > 0) || match[2] === "w" && !Number.isInteger(score)) continue;
+        kind = match[2];
+      }
+      candidates.push({ url, kind, score });
+    }
+    const pool = candidates.some((candidate) => candidate.kind === "x") ? candidates.filter((candidate) => candidate.kind === "x") : candidates;
+    let best = "";
+    let bestScore = -1;
+    for (const candidate of pool) {
+      if (candidate.score > bestScore) {
+        best = candidate.url;
+        bestScore = candidate.score;
+      }
+    }
+    return best;
+  }
+  function decodeBase64Prefix(source, maxChars = 64) {
+    const match = /^data:image\/[a-z0-9.+-]+;base64,([\s\S]+)$/i.exec(source);
+    if (!match) return null;
+    try {
+      const clean = match[1].replace(/\s+/g, "");
+      const binary = atob(clean.slice(0, Math.min(clean.length - clean.length % 4, maxChars)));
+      return Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+    } catch (e) {
+      return null;
+    }
+  }
+  function isPlaceholderSource(source) {
+    if (!source || source === "about:blank" || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(source)) return true;
+    if (!/^data:image\/(?:png|webp);base64,/i.test(source)) return false;
+    const bytes = decodeBase64Prefix(source, 64);
+    if (bytes && bytes.length >= 24 && bytes[0] === 137 && bytes[1] === 80) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return view.getUint32(16) === 1 && view.getUint32(20) === 1;
+    }
+    if (bytes && bytes.length >= 30 && String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]) === "VP8X") {
+      const w = (bytes[24] | bytes[25] << 8 | bytes[26] << 16) + 1;
+      const h = (bytes[27] | bytes[28] << 8 | bytes[29] << 16) + 1;
+      if (w === 1 && h === 1) return true;
+    }
+    return false;
+  }
+
   // src/extractor.ts
   var ignored = "script,style,noscript,nav,form,aside,svg,canvas,iframe,footer,[role='navigation'],[role='contentinfo']";
   var negativeMarker = /comment|sidebar|footer|nav|menu|related|recommend|cookie|consent|paywall|subscribe/i;
-  var blockSelector = "h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,table,img,div,section";
+  var BLOCK_BOUNDARY = /^(H[1-6]|P|LI|BLOCKQUOTE|PRE|TABLE|IMG|DIV|SECTION|ARTICLE|MAIN|UL|OL)$/;
   var nestedTextBlocks = "p,li,blockquote,pre,h1,h2,h3,h4,h5,h6";
+  var MAX_ARTICLE_PAGES = 500;
+  var MAX_ARTICLE_BLOCKS_PER_PAGE = 2e3;
+  var MAX_ARTICLE_TOTAL_BLOCKS = 2e4;
+  var MAX_ARTICLE_PARAGRAPH_CHARS = 1e6;
+  var MAX_ARTICLE_TABLE_ROWS = 2e3;
+  var MAX_ARTICLE_TABLE_COLS = 24;
+  var MAX_ARTICLE_CELL_CHARS = 1e5;
+  var hiddenCache = /* @__PURE__ */ new WeakMap();
   function hidden(element) {
     var _a;
-    if (element.closest("[hidden],[aria-hidden='true'],[inert]")) return true;
-    try {
-      const style = (_a = element.ownerDocument.defaultView) == null ? void 0 : _a.getComputedStyle(element);
-      return (style == null ? void 0 : style.display) === "none" || (style == null ? void 0 : style.visibility) === "hidden" || (style == null ? void 0 : style.visibility) === "collapse";
-    } catch (e) {
-      return false;
+    const cached = hiddenCache.get(element);
+    if (cached !== void 0) return cached;
+    let result = Boolean(element.closest("[hidden],[aria-hidden='true'],[inert]"));
+    if (!result) {
+      try {
+        const style = (_a = element.ownerDocument.defaultView) == null ? void 0 : _a.getComputedStyle(element);
+        result = (style == null ? void 0 : style.display) === "none" || (style == null ? void 0 : style.visibility) === "hidden" || (style == null ? void 0 : style.visibility) === "collapse";
+      } catch (e) {
+        result = false;
+      }
     }
+    hiddenCache.set(element, result);
+    return result;
   }
   function excluded(element, root) {
     if (hidden(element) || element.closest(ignored)) return true;
@@ -189,22 +360,72 @@
     return false;
   }
   function selectArticle(document2) {
-    const candidates = Array.from(document2.querySelectorAll("article,main,section,div,body"));
-    let best = document2.body;
+    var _a;
+    hiddenCache = /* @__PURE__ */ new WeakMap();
+    const body = document2.body || document2.documentElement;
+    const stats = /* @__PURE__ */ new WeakMap();
+    const skipped = /* @__PURE__ */ new WeakSet();
+    const postorder = [];
+    const stack = [{ el: body, parentSkip: false }];
+    while (stack.length) {
+      const { el, parentSkip } = stack.pop();
+      if (parentSkip) continue;
+      const style = (_a = document2.defaultView) == null ? void 0 : _a.getComputedStyle(el);
+      const skipHere = el.hasAttribute("hidden") || el.hasAttribute("inert") || el.getAttribute("aria-hidden") === "true" || el.matches(ignored) || (style == null ? void 0 : style.display) === "none" || (style == null ? void 0 : style.visibility) === "hidden" || (style == null ? void 0 : style.visibility) === "collapse";
+      if (skipHere) {
+        skipped.add(el);
+        hiddenCache.set(el, true);
+        continue;
+      }
+      hiddenCache.set(el, false);
+      postorder.push(el);
+      stats.set(el, { textLen: 0, paraLen: 0, headings: 0, landmarks: 0 });
+      for (const child of Array.from(el.children)) stack.push({ el: child, parentSkip: false });
+    }
+    for (let i = postorder.length - 1; i >= 0; i--) {
+      const el = postorder[i];
+      const own = stats.get(el);
+      let textLen = 0;
+      let paraLen = 0;
+      let headings = /^H[1-3]$/.test(el.tagName) ? 1 : 0;
+      let landmarks = /^(ARTICLE|MAIN)$/.test(el.tagName) ? 1 : 0;
+      for (const child of Array.from(el.children)) {
+        if (skipped.has(child)) continue;
+        const cs = stats.get(child);
+        if (!cs) continue;
+        textLen += cs.textLen;
+        paraLen += cs.paraLen;
+        headings += cs.headings;
+        landmarks += cs.landmarks;
+      }
+      if (el.tagName === "P") paraLen += textLen;
+      let ownDirectText = 0;
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === 3) ownDirectText += (child.textContent || "").trim().length;
+      }
+      own.textLen = Math.min(5e4, textLen + ownDirectText);
+      own.paraLen = paraLen;
+      own.headings = headings;
+      own.landmarks = landmarks;
+    }
+    const prioritized = Array.from(document2.querySelectorAll("article,main,[role='main']")).slice(0, 160);
+    const regular = Array.from(document2.querySelectorAll("section,div,body")).slice(0, 139);
+    const pool = prioritized.concat(regular).filter((el, idx, arr) => arr.indexOf(el) === idx);
+    if (!pool.includes(body)) pool.push(body);
+    let best = body;
     let bestScore = -Infinity;
-    for (const element of candidates) {
-      if (excluded(element, document2.body)) continue;
-      const text = (element.textContent || "").trim();
-      if (text.length < 80 && element.tagName !== "BODY") continue;
-      const paragraphs = Array.from(element.querySelectorAll("p")).filter((p) => !p.closest(ignored) && !hidden(p));
-      const paragraphLength = paragraphs.reduce((sum, p) => sum + (p.textContent || "").trim().length, 0);
+    for (const element of pool) {
+      if (element !== body && excluded(element, body)) continue;
+      const s = stats.get(element);
+      if (!s) continue;
+      const textLength = s.textLen;
+      if (textLength < 80 && element.tagName !== "BODY") continue;
       const marker = `${element.id} ${String(element.className)}`;
-      let score = paragraphLength + Math.min(text.length, 2e4) * 0.15;
+      let score = s.paraLen + Math.min(textLength, 2e4) * 0.15;
       score += element.tagName === "ARTICLE" ? 500 : element.tagName === "MAIN" ? 250 : 0;
-      score += Math.min(element.querySelectorAll("h1,h2,h3").length, 12) * 12;
-      if (negativeMarker.test(marker)) score -= 1e3;
+      score += Math.min(s.headings, 12) * 12;
       if (/article|content|entry|post|story|main/i.test(marker)) score += 180;
-      if (element.querySelectorAll("article,main").length > 0) score -= 120;
+      if (s.landmarks - (element.tagName === "ARTICLE" || element.tagName === "MAIN" ? 1 : 0) > 0) score -= 120;
       if (score > bestScore) {
         best = element;
         bestScore = score;
@@ -212,7 +433,31 @@
     }
     return best;
   }
-  function runsFor(element, directOnly = false) {
+  function mergeRuns(runs, collapseWhitespace) {
+    const merged = [];
+    for (const run of runs) {
+      const raw = String(run.text || "");
+      const text = collapseWhitespace ? raw.replace(/\s+/g, " ") : raw;
+      if (!text) continue;
+      const last = merged[merged.length - 1];
+      if (last && last.bold === run.bold && last.size === run.size && last.color === run.color) {
+        last.text = String(last.text) + text;
+      } else {
+        merged.push(__spreadProps(__spreadValues({}, run), { text }));
+      }
+    }
+    if (collapseWhitespace && merged.length) {
+      merged[0].text = String(merged[0].text).replace(/^\s+/, "");
+      if (!merged[0].text) merged.shift();
+    }
+    if (collapseWhitespace && merged.length) {
+      const last = merged[merged.length - 1];
+      last.text = String(last.text).replace(/\s+$/, "");
+      if (!last.text) merged.pop();
+    }
+    return merged.filter((run) => String(run.text).length > 0);
+  }
+  function runsFor(element) {
     const document2 = element.ownerDocument;
     const walker = document2.createTreeWalker(
       element,
@@ -220,38 +465,44 @@
       /* NodeFilter.SHOW_TEXT */
     );
     const runs = [];
+    const isPre = element.tagName === "PRE";
     let current = walker.nextNode();
     while (current) {
       const text = current.textContent || "";
       const parent = current.parentElement;
       const nearestTextBlock = parent == null ? void 0 : parent.closest(nestedTextBlocks);
-      const nestedGeneric = parent == null ? void 0 : parent.closest("div,section");
-      const ownedByDirectContainer = nearestTextBlock === element || nearestTextBlock === null && nestedGeneric === element;
-      if (text && parent && !parent.closest(ignored) && !hidden(parent) && (!directOnly || ownedByDirectContainer)) {
+      if (text && parent && nearestTextBlock === element && !parent.closest(ignored) && !hidden(parent)) {
         runs.push({ text, bold: Boolean(parent.closest("strong,b")), size: 16, color: "#111111" });
       }
       current = walker.nextNode();
     }
-    return runs;
+    return mergeRuns(runs, !isPre);
   }
-  function paragraph(element, directOnly = false) {
-    const runs = runsFor(element, directOnly);
-    return runs.reduce((sum, run) => sum + String(run.text).trim().length, 0) > 0 ? { type: "paragraph", runs } : null;
-  }
-  function bestSrcset(value) {
-    if (!value) return "";
-    let best = "";
-    let bestDensity = -1;
-    for (const item of value.split(",")) {
-      const parts = item.trim().split(/\s+/);
-      if (!parts[0]) continue;
-      const density = Number.parseFloat(parts[1] || "1x") || 1;
-      if (density > bestDensity) {
-        best = parts[0];
-        bestDensity = density;
+  function paragraphBlocksFromRuns(runs) {
+    if (!runs.some((run) => String(run.text).trim())) return [];
+    const blocks = [];
+    let current = [];
+    let chars = 0;
+    const flush = () => {
+      if (current.length) {
+        blocks.push({ type: "paragraph", runs: current });
+        current = [];
+        chars = 0;
+      }
+    };
+    for (const run of runs) {
+      let remaining = String(run.text);
+      while (remaining.length) {
+        const room = MAX_ARTICLE_PARAGRAPH_CHARS - chars;
+        const piece = remaining.length > room ? remaining.slice(0, room).replace(/[\uD800-\uDBFF]$/, "") : remaining;
+        if (piece.length) current.push(__spreadProps(__spreadValues({}, run), { text: piece }));
+        chars += piece.length;
+        remaining = remaining.slice(piece.length);
+        if (chars >= MAX_ARTICLE_PARAGRAPH_CHARS) flush();
       }
     }
-    return best;
+    flush();
+    return blocks;
   }
   function placeholder(source) {
     return !source || source === "about:blank" || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(source);
@@ -286,7 +537,7 @@
     }
     return btoa(binary);
   }
-  function mimeOf(bytes, declared) {
+  function mimeOf(bytes, _declared) {
     if (bytes.length >= 8 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71) return "image/png";
     if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "image/jpeg";
     if (bytes.length >= 12 && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" && String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP") return "image/webp";
@@ -294,19 +545,82 @@
       const brand = String.fromCharCode(...bytes.subarray(8, 12));
       if (brand === "avif" || brand === "avis") return "image/avif";
     }
-    return declared.split(";", 1)[0].toLowerCase();
+    return "";
+  }
+  function looksLikeSvg(bytes) {
+    const limit = Math.min(bytes.length, 1024);
+    let head = "";
+    for (let index = 0; index < limit; index++) head += String.fromCharCode(bytes[index]);
+    return /<svg[\s>]/i.test(head) || /<!doctype\s+svg/i.test(head);
+  }
+  function encodeCanvasPng(canvas) {
+    return canvas.toDataURL("image/png").split(",", 2)[1] || "";
+  }
+  async function rasterizeSvg(bytes, widthHint) {
+    if (bytes.length > 5 * 1024 * 1024) throw new Error("IMAGE_TOO_LARGE");
+    const doc = globalThis.document;
+    if (!doc || typeof doc.createElement !== "function" || typeof URL.createObjectURL !== "function") {
+      throw new Error("UNSUPPORTED_IMAGE");
+    }
+    let canRasterize = false;
+    try {
+      canRasterize = Boolean(doc.createElement("canvas").getContext("2d"));
+    } catch (e) {
+      canRasterize = false;
+    }
+    if (!canRasterize) throw new Error("UNSUPPORTED_IMAGE");
+    const blob = new Blob([bytes], { type: "image/svg+xml" });
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const image = doc.createElement("img");
+      await new Promise((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error("UNSUPPORTED_IMAGE"));
+        image.src = objectUrl;
+      });
+      const naturalWidth = image.naturalWidth || widthHint || 0;
+      const naturalHeight = image.naturalHeight || 0;
+      if (!(naturalWidth > 0 && naturalHeight > 0)) throw new Error("UNSUPPORTED_IMAGE");
+      const longest = Math.max(naturalWidth, naturalHeight);
+      let scale = Math.min(3, 2048 / longest);
+      if (!(scale > 0.05)) throw new Error("ELEMENT_TOO_LARGE");
+      let canvas = doc.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(naturalHeight * scale));
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("UNSUPPORTED_IMAGE");
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const data = encodeCanvasPng(canvas);
+        if (data && data.length * 3 / 4 <= 5 * 1024 * 1024) return { mime: "image/png", data };
+        const next = doc.createElement("canvas");
+        next.width = Math.max(1, Math.round(canvas.width * 0.6));
+        next.height = Math.max(1, Math.round(canvas.height * 0.6));
+        const nextContext = next.getContext("2d");
+        if (!nextContext) break;
+        nextContext.drawImage(canvas, 0, 0, next.width, next.height);
+        canvas = next;
+      }
+      throw new Error("IMAGE_TOO_LARGE");
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
   }
   function validateImage(bytes, declared, allowBrowserFormats = false) {
     if (bytes.length === 0) throw new Error("EMPTY_IMAGE");
     if (bytes.length > 5 * 1024 * 1024) throw new Error("IMAGE_TOO_LARGE");
-    const mime = mimeOf(bytes, declared);
+    const mime = mimeOf(bytes, declared.trim().toLowerCase());
     const supported = ["image/png", "image/jpeg", "image/webp"];
     if (allowBrowserFormats) supported.push("image/avif");
-    if (!supported.includes(mime)) throw new Error("UNSUPPORTED_IMAGE");
+    if (!mime || !supported.includes(mime)) throw new Error("UNSUPPORTED_IMAGE");
     return { mime, data: base64(bytes) };
+  }
+  function throwIfAborted(signal) {
+    if (signal == null ? void 0 : signal.aborted) throw new Error("CANCELLED");
   }
   async function imageResource(image, options = {}) {
     var _a, _b;
+    throwIfAborted(options.signal);
     if (image.url.startsWith("data:")) {
       const match = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(image.url);
       if (!match) throw new Error("INVALID_IMAGE");
@@ -315,19 +629,24 @@
         const binary = atob(match[3]);
         bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
       } else bytes = new TextEncoder().encode(decodeURIComponent(match[3]));
+      if (looksLikeSvg(bytes) || /image\/svg\+xml/i.test(match[1] || "")) return rasterizeSvg(bytes, image.widthHint || 0);
       return validateImage(bytes, match[1] || "", options.allowBrowserFormats === true);
     }
     if (!/^https?:\/\//i.test(image.url)) throw new Error("UNSUPPORTED_IMAGE_URL");
     let lastError = new Error("NETWORK");
     for (let attempt = 0; attempt < 2; attempt++) {
+      throwIfAborted(options.signal);
       try {
-        const response = await rawRequest({
+        const response = await rawRequest(__spreadProps(__spreadValues({
           method: "GET",
           url: image.url,
           responseType: "arraybuffer",
           timeout: 1e4 + attempt * 2e3,
+          anonymous: true
+        }, options.signal ? { signal: options.signal } : {}), {
           headers: { Accept: options.allowBrowserFormats ? "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8" : "image/webp,image/png,image/jpeg,*/*;q=0.8" }
-        });
+        }));
+        throwIfAborted(options.signal);
         if (response.status < 200 || response.status >= 300) throw new Error(`IMAGE_HTTP_${response.status}`);
         const body = response.response;
         let bytes;
@@ -342,8 +661,10 @@
         }
         const headers = String(response.responseHeaders || "");
         const declared = ((_b = (_a = /content-type:\s*([^\r\n]+)/i.exec(headers)) == null ? void 0 : _a[1]) == null ? void 0 : _b.trim()) || "";
+        if (looksLikeSvg(bytes) || /image\/svg\+xml/i.test(declared)) return rasterizeSvg(bytes, image.widthHint || 0);
         return validateImage(bytes, declared, options.allowBrowserFormats === true);
       } catch (error) {
+        throwIfAborted(options.signal);
         lastError = error;
         const code = error instanceof Error ? error.message : "NETWORK";
         const retryable = code === "NETWORK" || code === "TIMEOUT" || code === "IMAGE_HTTP_429" || /^IMAGE_HTTP_5\d\d$/.test(code);
@@ -354,67 +675,161 @@
     throw lastError;
   }
   function extractDocument(document2, sourceUrl = ((_a) => (_a = document2.location) == null ? void 0 : _a.href)() || "") {
-    var _a2, _b, _c, _d;
+    var _a2, _b;
+    hiddenCache = /* @__PURE__ */ new WeakMap();
     const root = selectArticle(document2);
     const blocks = [];
     const images = [];
     const warnings = [];
     const refsByUrl = /* @__PURE__ */ new Map();
-    const nodes = [root, ...Array.from(root.querySelectorAll(blockSelector))];
-    for (const element of nodes) {
-      if (excluded(element, root)) continue;
-      if (element !== root && element.closest("table") && element.tagName !== "TABLE") continue;
-      const ancestor = (_a2 = element.parentElement) == null ? void 0 : _a2.closest(nestedTextBlocks);
-      if (ancestor && root.contains(ancestor) && ["P", "LI", "BLOCKQUOTE", "PRE"].includes(element.tagName)) continue;
+    let emitted = 0;
+    let droppedByBudget = 0;
+    let budgetFull = false;
+    const pushBlock = (block) => {
+      emitted++;
+      if (blocks.length >= MAX_ARTICLE_TOTAL_BLOCKS) {
+        droppedByBudget++;
+        budgetFull = true;
+        return;
+      }
+      blocks.push(block);
+    };
+    const emitParagraphRuns = (runs) => {
+      for (const block of paragraphBlocksFromRuns(runs)) pushBlock(block);
+    };
+    const emitTable = (element) => {
+      var _a3;
+      const rawRows = Array.from(element.querySelectorAll("tr")).filter((row) => row.closest("table") === element).map(
+        (row) => Array.from(row.querySelectorAll("th,td")).filter((cell) => cell.closest("tr") === row).map((cell) => (cell.textContent || "").trim())
+      ).filter((row) => row.length > 0);
+      const width = Math.min(((_a3 = rawRows[0]) == null ? void 0 : _a3.length) || 0, MAX_ARTICLE_TABLE_COLS);
+      if (width < 1) return;
+      const rows = rawRows.map((row) => row.slice(0, width).concat(Array(Math.max(0, width - row.length)).fill("")).map((cell) => cell.slice(0, MAX_ARTICLE_CELL_CHARS)));
+      const headerRow = element.querySelector("th") !== null && rows.length > 0;
+      const header = rows[0];
+      const bodyRows = headerRow ? rows.slice(1) : rows;
+      const maxChunkRows = headerRow ? MAX_ARTICLE_TABLE_ROWS - 1 : MAX_ARTICLE_TABLE_ROWS;
+      const makeChunks = bodyRows.length ? bodyRows : [null];
+      for (let start = 0; start < makeChunks.length; start += maxChunkRows) {
+        const sliceRows = bodyRows.length ? bodyRows.slice(start, start + maxChunkRows) : [header];
+        pushBlock({ type: "table", rows: headerRow ? [header, ...sliceRows] : sliceRows, headerRow });
+      }
+    };
+    const emitImage = (element) => {
+      const image = element;
+      const source = imageSource(image);
+      if (!source) {
+        warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u5360\u4F4D\u56FE\u7247");
+        return;
+      }
+      let url = source;
+      try {
+        url = new URL(source, sourceUrl || document2.baseURI).href;
+      } catch (e) {
+        warnings.push("\u5DF2\u8DF3\u8FC7\u5730\u5740\u65E0\u6548\u7684\u56FE\u7247");
+        return;
+      }
+      const widthHint = Math.min(Math.max(image.naturalWidth || image.width || 800, 16), 8192);
+      let ref = refsByUrl.get(url);
+      if (!ref) {
+        ref = `img://${images.length}`;
+        refsByUrl.set(url, ref);
+        images.push({ ref, url, widthHint });
+      }
+      pushBlock({ type: "image", ref, widthHint });
+    };
+    const appendInline = (node, runs, stopAtBlocks) => {
+      if (node.nodeType === 3) {
+        const text = node.textContent || "";
+        const parent = node.parentElement;
+        if (text && parent) runs.push({ text, bold: Boolean(parent.closest("strong,b")), size: 16, color: "#111111" });
+        return false;
+      }
+      if (node.nodeType !== 1) return false;
+      const el = node;
+      if (stopAtBlocks && BLOCK_BOUNDARY.test(el.tagName)) return true;
+      if (excluded(el, root)) return false;
+      for (const child of Array.from(el.childNodes)) {
+        if (appendInline(child, runs, true)) return true;
+      }
+      return false;
+    };
+    const visitChildren = (container) => {
+      let inlineRuns = [];
+      const flushInline = () => {
+        if (!inlineRuns.length) return;
+        const merged = mergeRuns(inlineRuns, container.tagName !== "PRE");
+        inlineRuns = [];
+        emitParagraphRuns(merged);
+      };
+      for (const child of Array.from(container.childNodes)) {
+        if (budgetFull) {
+          flushInline();
+          return;
+        }
+        if (child.nodeType === 3) {
+          const textNode = child;
+          if (textNode.textContent && textNode.parentElement) {
+            inlineRuns.push({ text: textNode.textContent, bold: false, size: 16, color: "#111111" });
+          }
+          continue;
+        }
+        if (child.nodeType !== 1) continue;
+        const el = child;
+        if (BLOCK_BOUNDARY.test(el.tagName)) {
+          flushInline();
+          visitElement(el);
+        } else {
+          if (!excluded(el, root)) {
+            for (const sub of Array.from(el.childNodes)) {
+              if (sub.nodeType === 1 && BLOCK_BOUNDARY.test(sub.tagName)) {
+                flushInline();
+                visitElement(sub);
+              } else appendInline(sub, inlineRuns, false);
+            }
+          }
+        }
+      }
+      flushInline();
+    };
+    const visitElement = (element) => {
+      if (budgetFull || element !== root && excluded(element, root)) return;
+      if (element.tagName === "TABLE") {
+        emitTable(element);
+        return;
+      }
+      if (element.tagName === "IMG") {
+        emitImage(element);
+        return;
+      }
       if (/^H[1-6]$/.test(element.tagName)) {
         const text = (element.textContent || "").trim();
-        if (text) blocks.push({ type: "heading", level: Number(element.tagName[1]), text });
-      } else if (["P", "LI", "BLOCKQUOTE", "PRE"].includes(element.tagName)) {
-        const block = paragraph(element);
-        if (block) blocks.push(block);
-      } else if (element.tagName === "DIV" || element.tagName === "SECTION") {
-        const block = paragraph(element, true);
-        if (block) blocks.push(block);
-      } else if (element.tagName === "TABLE") {
-        const rows = Array.from(element.querySelectorAll("tr")).filter((row) => row.closest("table") === element).map(
-          (row) => Array.from(row.querySelectorAll("th,td")).filter((cell) => cell.closest("tr") === row).map((cell) => (cell.textContent || "").trim())
-        ).filter((row) => row.length > 0);
-        const width = ((_b = rows[0]) == null ? void 0 : _b.length) || 0;
-        const rectangular = rows.filter((row) => row.length === width);
-        if (width > 0 && width <= 24 && rectangular.length > 0) {
-          blocks.push({ type: "table", rows: rectangular, headerRow: element.querySelector("th") !== null });
-        }
-      } else if (element.tagName === "IMG") {
-        const image = element;
-        const source = imageSource(image);
-        if (!source) {
-          warnings.push("\u5DF2\u8DF3\u8FC7\u65E0\u6709\u6548\u5730\u5740\u7684\u5360\u4F4D\u56FE\u7247");
-          continue;
-        }
-        let url = source;
-        try {
-          url = new URL(source, sourceUrl || document2.baseURI).href;
-        } catch (e) {
-          warnings.push("\u5DF2\u8DF3\u8FC7\u5730\u5740\u65E0\u6548\u7684\u56FE\u7247");
-          continue;
-        }
-        const widthHint = Math.min(Math.max(image.naturalWidth || image.width || 800, 16), 8192);
-        let ref = refsByUrl.get(url);
-        if (!ref) {
-          ref = `img://${images.length}`;
-          refsByUrl.set(url, ref);
-          images.push({ ref, url, widthHint });
-        }
-        blocks.push({ type: "image", ref, widthHint });
+        if (text) pushBlock({ type: "heading", level: Number(element.tagName[1]), text });
+        return;
       }
+      if (["P", "LI", "BLOCKQUOTE", "PRE"].includes(element.tagName)) {
+        emitParagraphRuns(runsFor(element));
+        return;
+      }
+      visitChildren(element);
+    };
+    visitElement(root);
+    const pages = [];
+    for (let start = 0; start < blocks.length; start += MAX_ARTICLE_BLOCKS_PER_PAGE) {
+      if (pages.length >= MAX_ARTICLE_PAGES) break;
+      pages.push({ blocks: blocks.slice(start, start + MAX_ARTICLE_BLOCKS_PER_PAGE) });
     }
-    const title = ((_d = (_c = root.querySelector("h1")) == null ? void 0 : _c.textContent) == null ? void 0 : _d.trim()) || document2.title.trim() || "Untitled";
+    const retained = pages.reduce((sum, page) => sum + page.blocks.length, 0);
+    if (retained < emitted || droppedByBudget > 0) {
+      warnings.push(`\u6B63\u6587\u8D85\u957F\u5DF2\u622A\u65AD\uFF1A\u539F\u751F\u9875\u6570/\u5757\u6570\u4E0A\u9650\u5185\u4FDD\u7559\u524D ${retained} \u4E2A\u5185\u5BB9\u5757\uFF08\u539F\u63D0\u53D6 ${emitted} \u5757\uFF09`);
+    }
+    const title = ((_b = (_a2 = root.querySelector("h1")) == null ? void 0 : _a2.textContent) == null ? void 0 : _b.trim()) || document2.title.trim() || "Untitled";
     return {
       contract: {
         contract: "pdf-blitzkrieg/page-content",
         version: 1,
         meta: { title: title.slice(0, 300), sourceUrl, createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "article" },
-        pages: [{ blocks }],
+        pages: pages.length ? pages : [{ blocks: [] }],
         resources: {}
       },
       images,
@@ -440,23 +855,14 @@
     return Math.max(((_a = document2.documentElement) == null ? void 0 : _a.scrollHeight) || 0, ((_b = document2.body) == null ? void 0 : _b.scrollHeight) || 0);
   }
   function placeholder2(source) {
-    return !source || source === "about:blank" || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(source);
+    return isPlaceholderSource(source);
   }
-  function bestSrcset2(value) {
-    if (!value) return "";
-    let best = "";
-    let bestDensity = -1;
-    for (const item of value.split(",")) {
-      const parts = item.trim().split(/\s+/);
-      if (!parts[0]) continue;
-      const descriptor = parts[1] || "1x";
-      const density = Number.parseFloat(descriptor) || 1;
-      if (density > bestDensity) {
-        best = parts[0];
-        bestDensity = density;
-      }
-    }
-    return best;
+  function hasNonPlaceholderLazySource(image) {
+    const attrs = ["data-original", "data-lazy-src", "data-src", "data-url", "data-fullsrc", "data-large_image", "data-actualsrc"];
+    return attrs.some((attr) => {
+      const value = image.getAttribute(attr);
+      return Boolean(value && !placeholder2(value));
+    }) || Boolean(bestSrcset(image.getAttribute("data-srcset")));
   }
   function promoteLazyImages(document2) {
     for (const image of Array.from(document2.querySelectorAll("img"))) {
@@ -464,7 +870,8 @@
       const lazySrcset = image.getAttribute("data-srcset");
       if (lazySrcset && !image.getAttribute("srcset")) image.srcset = lazySrcset;
       const current = image.currentSrc || image.getAttribute("src") || "";
-      if (!placeholder2(current) && image.complete && image.naturalWidth > 0) continue;
+      const tinyPlaceholder = image.naturalWidth > 0 && image.naturalWidth <= 2 && image.naturalHeight <= 2 && hasNonPlaceholderLazySource(image);
+      if (!placeholder2(current) && !tinyPlaceholder && image.complete && image.naturalWidth > 0) continue;
       const candidate = [
         image.getAttribute("data-original"),
         image.getAttribute("data-lazy-src"),
@@ -473,7 +880,7 @@
         image.getAttribute("data-fullsrc"),
         image.getAttribute("data-large_image"),
         image.getAttribute("data-actualsrc"),
-        bestSrcset2(image.getAttribute("srcset") || lazySrcset)
+        bestSrcset(image.getAttribute("srcset") || lazySrcset)
       ].find((value) => value && !placeholder2(value));
       if (candidate && candidate !== image.getAttribute("src")) image.src = candidate;
     }
@@ -510,18 +917,51 @@
       return image.src && rect.width > 0 && rect.height > 0 && !image.complete;
     });
     if (!images.length || budgetMs <= 0) return;
-    await Promise.race([
-      Promise.all(images.map((image) => new Promise((resolve) => {
-        const finish = () => {
-          image.removeEventListener("load", finish);
-          image.removeEventListener("error", finish);
-          resolve();
+    await new Promise((resolve) => {
+      let done = false;
+      const handlers = /* @__PURE__ */ new Map();
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        for (const [image, handler] of handlers) {
+          image.removeEventListener("load", handler);
+          image.removeEventListener("error", handler);
+        }
+        handlers.clear();
+        resolve();
+      };
+      const timer = setTimeout(finish, budgetMs);
+      let remaining = images.length;
+      for (const image of images) {
+        const handler = () => {
+          if (handlers.has(image)) {
+            image.removeEventListener("load", handler);
+            image.removeEventListener("error", handler);
+            handlers.delete(image);
+            if (--remaining <= 0) finish();
+          }
         };
-        image.addEventListener("load", finish, { once: true });
-        image.addEventListener("error", finish, { once: true });
-      }))),
-      sleep(budgetMs)
-    ]);
+        handlers.set(image, handler);
+        image.addEventListener("load", handler);
+        image.addEventListener("error", handler);
+      }
+    });
+  }
+  function instantScroll(document2, view, x, y) {
+    var _a, _b;
+    const root = document2.documentElement;
+    const body = document2.body;
+    const previousRoot = (_a = root == null ? void 0 : root.style.scrollBehavior) != null ? _a : "";
+    const previousBody = (_b = body == null ? void 0 : body.style.scrollBehavior) != null ? _b : "";
+    try {
+      if (root) root.style.scrollBehavior = "auto";
+      if (body) body.style.scrollBehavior = "auto";
+      view.scrollTo(x, y);
+    } finally {
+      if (root) root.style.scrollBehavior = previousRoot;
+      if (body) body.style.scrollBehavior = previousBody;
+    }
   }
   async function preparePage(document2, overrides = {}) {
     const options = __spreadValues(__spreadValues({}, defaults), overrides);
@@ -539,7 +979,7 @@
       promoteLazyImages(document2);
       mutations += await observeQuiet(document2, options.mutationQuietMs, Math.min(1200, options.budgetMs));
       let previousHeight = heightOf(document2);
-      if (originalY !== 0) view.scrollTo(originalX, 0);
+      if (originalY !== 0) instantScroll(document2, view, originalX, 0);
       while (rounds < options.maxRounds) {
         if (options.shouldCancel()) throw new Error("CANCELLED");
         const elapsed = Date.now() - started;
@@ -552,7 +992,7 @@
         const height = heightOf(document2);
         const next = Math.min(current + viewport * 0.85, Math.max(height - viewport * 0.15, 0));
         const observation = observeQuiet(document2, options.mutationQuietMs, Math.min(800, Math.max(options.budgetMs - (Date.now() - started), 0)));
-        view.scrollTo(0, next);
+        instantScroll(document2, view, 0, next);
         rounds++;
         await sleep(Math.min(options.stepDelayMs, Math.max(options.budgetMs - (Date.now() - started), 0)));
         if (options.shouldCancel()) throw new Error("CANCELLED");
@@ -571,7 +1011,7 @@
       return { mutations, scrollRounds: rounds, truncated };
     } finally {
       try {
-        view.scrollTo(originalX, originalY);
+        instantScroll(document2, view, originalX, originalY);
       } catch (e) {
       }
     }
@@ -590,39 +1030,526 @@
   var MAX_VISUAL_TEXT_RUN_CHARS = 2e3;
   var MAX_VISUAL_TEXT_NODE_CHARS = 2e5;
   var MAX_VISUAL_TEXT_JSON_BYTES = 2 * 1024 * 1024;
+  var MAX_RENDER_CHUNK_HEIGHT = 16384;
+  var MAX_LOCAL_RASTER_PIXELS = 6e6;
+  var MAX_USE_DEPTH = 16;
+  var MAX_USE_EXPANDED_NODES = 6e4;
   var XHTML_NS = "http://www.w3.org/1999/xhtml";
   var SVG_NS = "http://www.w3.org/2000/svg";
   var TRANSPARENT_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNgYGBgAAAABQABeqhXUAAAAABJRU5ErkJggg==";
   var OWN_UI = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  var HIDDEN_SELECTOR = "[hidden],[inert],script,style,noscript,iframe,object,embed";
   function normalizedText(value) {
     return value.replace(/\s+/g, " ").trim();
   }
   function rounded(value) {
     return Math.round(value * 1e3) / 1e3;
   }
-  function visibleTextParent(element, view) {
+  function centerY(rect) {
+    var _a;
+    return rect.top + (((_a = rect.bottom) != null ? _a : rect.top + rect.height) - rect.top) / 2;
+  }
+  function truncateUtf16(value, max) {
+    if (value.length <= max) return value;
+    const sliced = value.slice(0, max);
+    return /[\uD800-\uDBFF]$/.test(sliced) ? sliced.slice(0, -1) : sliced;
+  }
+  function checkpoint(options) {
+    var _a, _b;
+    if (((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw new Error("CANCELLED");
+  }
+  function clipPathHidesAll(style, current) {
+    const clip = style.clip || "";
+    if (clip && clip !== "auto") {
+      const match = /rect\(([^)]+)\)/i.exec(clip);
+      if (match) {
+        const edges = match[1].trim().split(/[\s,]+/);
+        if (edges.length === 4) {
+          const num = (edge) => edge === "auto" ? null : Number.isFinite(Number.parseFloat(edge)) ? Number.parseFloat(edge) : null;
+          const top = num(edges[0]);
+          const right = num(edges[1]);
+          const bottom = num(edges[2]);
+          const left = num(edges[3]);
+          if (top !== null && bottom !== null && bottom <= top || left !== null && right !== null && right <= left) return true;
+        }
+      }
+    }
+    const cp = (style.clipPath || "").trim();
+    if (cp && cp !== "none") {
+      const circle = /^circle\(\s*([^)]+)\)/i.exec(cp);
+      if (circle) {
+        const radius = circle[1].split(/\s+/)[0];
+        if (Number.parseFloat(radius) === 0) return true;
+      }
+      const ellipse = /^ellipse\(\s*([^)]+)\)/i.exec(cp);
+      if (ellipse) {
+        const radii = ellipse[1].split(/\s+/).slice(0, 2);
+        if (radii.some((r) => Number.parseFloat(r) === 0)) return true;
+      }
+      const inset = /^inset\(\s*([^)]+)\)/i.exec(cp);
+      if (inset) {
+        const tokens = inset[1].trim().split(/[\s,]+/).filter(Boolean).map((token2) => ({
+          value: Number.parseFloat(token2),
+          percent: token2.endsWith("%")
+        })).filter((t) => Number.isFinite(t.value));
+        if (tokens.length >= 1 && tokens.length <= 4) {
+          const [t, r, b, l] = tokens.length === 1 ? [tokens[0], tokens[0], tokens[0], tokens[0]] : tokens.length === 2 ? [tokens[0], tokens[1], tokens[0], tokens[1]] : tokens.length === 3 ? [tokens[0], tokens[1], tokens[2], tokens[1]] : tokens;
+          const needBox = [t, r, b, l].some((v) => !v.percent);
+          const box = needBox ? current.getBoundingClientRect() : null;
+          const toPx = (v, base) => v.percent ? v.value * base / 100 : v.value;
+          const w = (box == null ? void 0 : box.width) || 0;
+          const h = (box == null ? void 0 : box.height) || 0;
+          const verticalHidden = t.percent && b.percent ? t.value + b.value >= 99.9 : h > 0 && toPx(t, h) + toPx(b, h) >= h - 0.01;
+          const horizontalHidden = l.percent && r.percent ? l.value + r.value >= 99.9 : w > 0 && toPx(l, w) + toPx(r, w) >= w - 0.01;
+          if (verticalHidden || horizontalHidden) return true;
+        }
+      }
+    }
+    return false;
+  }
+  function visibleParent(element, view, allowAriaHidden) {
+    if (element.closest(OWN_UI) || element.closest(HIDDEN_SELECTOR)) return false;
+    const inSvg = element.namespaceURI === SVG_NS || Boolean(element.closest("svg"));
     let current = element;
     while (current) {
-      if (current.matches(OWN_UI) || current.closest(OWN_UI) || current.closest("[hidden],[aria-hidden='true'],[inert],script,style,noscript,iframe,object,embed")) return false;
       const style = view.getComputedStyle(current);
       if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.contentVisibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0) return false;
+      if (!allowAriaHidden && current.getAttribute("aria-hidden") === "true" && !inSvg) return false;
+      if (clipPathHidesAll(style, current)) return false;
+      if ((style.position === "absolute" || style.position === "fixed") && (style.overflowX === "hidden" || style.overflowX === "clip" || style.overflowY === "hidden" || style.overflowY === "clip")) {
+        const box = current.getBoundingClientRect();
+        if (box.width <= 2 && box.height <= 2) return false;
+      }
       if (current === element.ownerDocument.body) break;
       current = current.parentElement;
     }
     return true;
   }
+  function visibleTextParent(element, view) {
+    return visibleParent(element, view, false);
+  }
+  function visibleDecorationParent(element, view) {
+    return visibleParent(element, view, true);
+  }
+  function layoutScale(element) {
+    const rect = element.getBoundingClientRect();
+    const size = element;
+    const offsetWidth = size.offsetWidth || 0;
+    const offsetHeight = size.offsetHeight || 0;
+    return {
+      x: offsetWidth > 0 && rect.width > 0 ? rect.width / offsetWidth : 1,
+      y: offsetHeight > 0 && rect.height > 0 ? rect.height / offsetHeight : 1
+    };
+  }
+  function ancestorOverflowClipBox(document2, parent) {
+    let left = -Number.MAX_VALUE, top = -Number.MAX_VALUE;
+    let right = Number.MAX_VALUE, bottom = Number.MAX_VALUE;
+    const view = document2.defaultView;
+    if (view) {
+      let ancestor = parent;
+      while (ancestor) {
+        const style = view.getComputedStyle(ancestor);
+        const overflowX = style.overflowX || style.overflow || "";
+        const overflowY = style.overflowY || style.overflow || "";
+        if (overflowX && overflowX !== "visible" || overflowY && overflowY !== "visible") {
+          const bounds = ancestor.getBoundingClientRect();
+          if (bounds.width > 0 && bounds.height > 0) {
+            const scale = layoutScale(ancestor);
+            const padLeft = bounds.left + (ancestor.clientLeft || 0) * scale.x;
+            const padTop = bounds.top + (ancestor.clientTop || 0) * scale.y;
+            const clientW = ancestor.clientWidth > 0 ? ancestor.clientWidth * scale.x : bounds.width;
+            const clientH = ancestor.clientHeight > 0 ? ancestor.clientHeight * scale.y : bounds.height;
+            const expandsPage = ancestor === document2.body || ancestor === document2.documentElement || ancestor.getAttribute(EXPAND_ATTR) !== null || isPageScrollContainer(view, ancestor);
+            if (overflowX && overflowX !== "visible" && !expandsPage) {
+              left = Math.max(left, padLeft);
+              right = Math.min(right, padLeft + clientW);
+            }
+            if (overflowY && overflowY !== "visible") {
+              top = Math.max(top, padTop);
+              bottom = Math.min(bottom, padTop + clientH);
+            }
+          }
+        }
+        if (ancestor === document2.body) break;
+        ancestor = ancestor.parentElement;
+      }
+    }
+    return { left, right, top, bottom };
+  }
+  function visibleAncestorClipBox(document2, element) {
+    var _a;
+    return ancestorOverflowClipBox(document2, (_a = element.parentElement) != null ? _a : element);
+  }
+  function visibleElementClipBox(document2, element) {
+    const view = document2.defaultView;
+    if (!view) return null;
+    const rect = element.getBoundingClientRect();
+    const box = ancestorOverflowClipBox(document2, element);
+    const left = Math.max(rect.left, box.left);
+    const right = Math.min(rect.right, box.right);
+    const top = Math.max(rect.top, box.top);
+    const bottom = Math.min(rect.bottom, box.bottom);
+    if (!(right - left > 0.5) || !(bottom - top > 0.5)) return null;
+    return { left, top, right, bottom };
+  }
+  function capturePageWidth(document2) {
+    const view = document2.defaultView;
+    const root = document2.documentElement;
+    const body = document2.body;
+    const viewport = Math.max((view == null ? void 0 : view.innerWidth) || 0, (root == null ? void 0 : root.clientWidth) || 0);
+    if (!view || !root || !body || viewport < 16) {
+      return Math.ceil(Math.max((root == null ? void 0 : root.scrollWidth) || 0, (body == null ? void 0 : body.scrollWidth) || 0, 0));
+    }
+    let width = viewport;
+    width = Math.max(
+      width,
+      (root.scrollWidth || 0) * layoutScale(root).x,
+      (body.scrollWidth || 0) * layoutScale(body).x
+    );
+    for (const element of findExpandableScrollContainers(document2)) {
+      const box = element.getBoundingClientRect();
+      const scale = layoutScale(element).x;
+      const extent = ((element.clientLeft || 0) + (element.scrollWidth || 0)) * scale;
+      width = Math.max(width, box.left + extent);
+    }
+    return Math.ceil(width);
+  }
+  var EXPAND_ATTR = "data-pdf-blitzkrieg-expand";
+  var EXPAND_STYLE_ID = "pdf-blitzkrieg-expand-style";
+  var EXPAND_WIDTH_VAR = "--pdf-blitzkrieg-expand-width";
+  var EXPAND_CSS = [
+    `[${EXPAND_ATTR}="pin"]{height:auto!important;max-height:none!important;overflow-x:clip!important;overflow-y:visible!important;width:var(${EXPAND_WIDTH_VAR})!important}`,
+    `html[${EXPAND_ATTR}="root"],body[${EXPAND_ATTR}="root"]{height:auto!important;max-height:none!important;overflow-x:clip!important;overflow-y:visible!important}`
+  ].join("\n");
+  function isFixedPositioned(view, element) {
+    const root = view.document.documentElement;
+    for (let node = element; node && node !== root; node = node.parentElement) {
+      if (view.getComputedStyle(node).position === "fixed") return true;
+    }
+    return false;
+  }
+  function isPageScrollContainer(view, element) {
+    if (element.matches(OWN_UI) || element.closest(OWN_UI) || element.closest("svg,canvas")) return false;
+    const style = view.getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0) return false;
+    const overflowY = style.overflowY || style.overflow || "";
+    if (!/(auto|scroll|overlay)/.test(overflowY)) return false;
+    const root = view.document.documentElement;
+    const viewportWidth = Math.max(view.innerWidth || 0, (root == null ? void 0 : root.clientWidth) || 0);
+    const box = element.getBoundingClientRect();
+    if (box.width < 160 || box.height < 160) return false;
+    if (viewportWidth >= 160 && box.width < viewportWidth * 0.5) return false;
+    const clientHeight = element.clientHeight || 0;
+    const scrollHeight = element.scrollHeight || 0;
+    if (clientHeight <= 0 || scrollHeight <= clientHeight + 40 || scrollHeight < clientHeight * 1.08) return false;
+    if (isFixedPositioned(view, element)) return false;
+    return true;
+  }
+  function findExpandableScrollContainers(document2) {
+    const view = document2.defaultView;
+    const root = document2.documentElement;
+    if (!view || !document2.body || !root) return [];
+    const candidates = [];
+    for (const element of Array.from(document2.body.querySelectorAll("*"))) {
+      if (isPageScrollContainer(view, element)) candidates.push(element);
+    }
+    return candidates;
+  }
+  function expandScrollContainers(document2) {
+    const view = document2.defaultView;
+    const root = document2.documentElement;
+    if (!view || !document2.body || !root) return { count: 0, restore: () => {
+    } };
+    const candidates = findExpandableScrollContainers(document2);
+    if (!candidates.length) return { count: 0, restore: () => {
+    } };
+    const saved = [];
+    const mark = (element, value, pinnedWidth) => {
+      var _a;
+      const htmlElement = element;
+      saved.push({
+        element,
+        previous: element.getAttribute(EXPAND_ATTR),
+        previousWidth: ((_a = htmlElement.style) == null ? void 0 : _a.getPropertyValue(EXPAND_WIDTH_VAR)) || ""
+      });
+      if (pinnedWidth !== void 0) htmlElement.style.setProperty(EXPAND_WIDTH_VAR, `${pinnedWidth}px`);
+      element.setAttribute(EXPAND_ATTR, value);
+    };
+    const pinWidthFor = (element) => {
+      const box = element.getBoundingClientRect();
+      const style = view.getComputedStyle(element);
+      const px = (value) => Number.parseFloat(value) || 0;
+      if (style.boxSizing === "border-box") return box.width;
+      const scale = layoutScale(element).x;
+      return Math.max(1, box.width - (px(style.paddingLeft) + px(style.paddingRight) + px(style.borderLeftWidth) + px(style.borderRightWidth)) * scale);
+    };
+    const styleElement = document2.createElement("style");
+    styleElement.id = EXPAND_STYLE_ID;
+    styleElement.textContent = EXPAND_CSS;
+    (document2.head || root).appendChild(styleElement);
+    for (const element of candidates) mark(element, "pin", Math.round(pinWidthFor(element) * 100) / 100);
+    mark(root, "root");
+    if (document2.body !== root) mark(document2.body, "root");
+    void root.getBoundingClientRect();
+    return {
+      count: candidates.length,
+      restore: () => {
+        for (const item of saved) {
+          const htmlElement = item.element;
+          if (item.previous === null) item.element.removeAttribute(EXPAND_ATTR);
+          else item.element.setAttribute(EXPAND_ATTR, item.previous);
+          if (htmlElement.style) {
+            if (item.previousWidth) htmlElement.style.setProperty(EXPAND_WIDTH_VAR, item.previousWidth);
+            else htmlElement.style.removeProperty(EXPAND_WIDTH_VAR);
+          }
+        }
+        styleElement.remove();
+      }
+    };
+  }
+  async function settleExpandedPage(document2) {
+    var _a;
+    const view = document2.defaultView;
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    if (view && typeof view.requestAnimationFrame === "function") {
+      await new Promise((resolve) => view.requestAnimationFrame(() => resolve()));
+      await new Promise((resolve) => view.requestAnimationFrame(() => resolve()));
+    } else {
+      await wait(16);
+    }
+    const deadline = Date.now() + 900;
+    let lastHeight = -1;
+    let stableTicks = 0;
+    while (Date.now() < deadline) {
+      const height = ((_a = document2.body) == null ? void 0 : _a.scrollHeight) || 0;
+      if (height > 0 && height === lastHeight) stableTicks++;
+      else stableTicks = 0;
+      lastHeight = height;
+      if (stableTicks >= 2) break;
+      await wait(60);
+    }
+  }
+  async function withExpandedPage(document2, run) {
+    const expansion = expandScrollContainers(document2);
+    try {
+      if (expansion.count > 0) await settleExpandedPage(document2);
+      return await run(expansion.count > 0);
+    } finally {
+      expansion.restore();
+    }
+  }
+  function unionClippedLineRect(document2, parent, rects) {
+    if (!rects.length) return null;
+    const box = ancestorOverflowClipBox(document2, parent);
+    const left = Math.max(Math.min(...rects.map((rect) => rect.left)), box.left);
+    const top = Math.max(Math.min(...rects.map((rect) => rect.top)), box.top);
+    const right = Math.min(Math.max(...rects.map((rect) => rect.right)), box.right);
+    const bottom = Math.min(Math.max(...rects.map((rect) => rect.bottom)), box.bottom);
+    const width = right - left;
+    const height = bottom - top;
+    if (width <= 0 || height <= 0) return null;
+    return { x: left, y: top, width, height, left, right, top, bottom };
+  }
   function textNodeLines(document2, node, options) {
+    var _a, _b;
     const value = node.textContent || "";
     const range = document2.createRange();
     const rectangles = () => Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
     const lines = [];
+    const rectsFor = (from, to) => {
+      try {
+        range.setStart(node, from);
+        range.setEnd(node, to);
+      } catch (e) {
+      }
+      return Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
+    };
+    const charRects = /* @__PURE__ */ new Map();
+    const charBox = (index) => {
+      if (index < 0 || index >= value.length) return null;
+      const cached = charRects.get(index);
+      if (cached) return cached;
+      let box = null;
+      try {
+        range.setStart(node, index);
+        range.setEnd(node, index + 1);
+        if (typeof range.getBoundingClientRect === "function") {
+          const b = range.getBoundingClientRect();
+          if (b && b.width > 0 && b.height > 0) {
+            box = { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+          }
+        }
+      } catch (e) {
+      }
+      if (!box) {
+        const list = rectsFor(index, index + 1);
+        if (list.length) {
+          const b = list[0];
+          box = { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+        }
+      }
+      if (box) charRects.set(index, box);
+      return box;
+    };
+    const charCenter = (index, anchor) => {
+      const box = charBox(index);
+      return box ? centerY(box) : anchor;
+    };
+    let cssFontSize = 16;
+    let directionRtl = false;
+    try {
+      const style = (_a = document2.defaultView) == null ? void 0 : _a.getComputedStyle(node.parentElement);
+      const parsed = Number.parseFloat((style == null ? void 0 : style.fontSize) || "");
+      if (Number.isFinite(parsed) && parsed > 0) cssFontSize = parsed;
+      directionRtl = (style == null ? void 0 : style.direction) === "rtl";
+    } catch (e) {
+    }
+    let lastEmittedNonSpace = -1;
+    let overflowHiddenText = false;
+    const lastNonSpaceIn = (lo, hi) => {
+      for (let i = hi - 1; i >= lo; i--) if (!/\s/.test(value[i])) return i;
+      return -1;
+    };
+    const lineIndexSpans = [];
+    const spanWidth = (lo, hi) => {
+      let width = 0;
+      for (let i = lo; i < hi; i++) {
+        const b = charBox(i);
+        width += b && b.width > 0 && b.width <= Math.max(24, cssFontSize * 2.5) ? b.width : cssFontSize * 0.5;
+      }
+      return width;
+    };
+    const appendEllipsisIfClamped = () => {
+      if (!lines.length || !node.parentElement || !lineIndexSpans.length) return;
+      let globalLast = value.length - 1;
+      while (globalLast >= 0 && /\s/.test(value[globalLast])) globalLast--;
+      if (lastEmittedNonSpace < 0 || lastEmittedNonSpace >= globalLast || !overflowHiddenText) return;
+      const last = lines[lines.length - 1];
+      if (/…$|\.\.\.$/.test(last.text)) return;
+      const clipBox = ancestorOverflowClipBox(document2, node.parentElement);
+      const maxW = clipBox.right - last.rect.left;
+      if (!Number.isFinite(maxW) || maxW < cssFontSize * 1.4) return;
+      const [spanStart, spanEnd] = lineIndexSpans[lineIndexSpans.length - 1];
+      let endIdx = Math.max(spanStart, spanEnd);
+      let body = normalizedText(value.slice(spanStart, endIdx));
+      let drops = 0;
+      while (spanWidth(spanStart, endIdx) + cssFontSize > maxW && body.length > 1 && drops < 4) {
+        endIdx--;
+        while (endIdx > spanStart && /\s/.test(value[endIdx - 1])) endIdx--;
+        body = normalizedText(value.slice(spanStart, endIdx));
+        drops++;
+      }
+      if (!body || spanWidth(spanStart, endIdx) + cssFontSize > maxW) return;
+      last.text = `${body}\u2026`;
+      last.clipX = true;
+      const needed = spanWidth(spanStart, endIdx) + cssFontSize;
+      const newWidth = Math.min(maxW, Math.max(last.rect.width, needed));
+      last.rect.width = newWidth;
+      last.rect.right = last.rect.left + newWidth;
+      last.rect.x = last.rect.left;
+    };
+    const pushLine = (from, to, rects, refCenter, lineStep, fallbackChar) => {
+      const baseText = normalizedText(value.slice(from, to));
+      if (!baseText || !node.parentElement) return;
+      const tolerance = Math.max(2, lineStep * 0.65);
+      const kept = rects.filter((rect2) => Math.abs(centerY(rect2) - refCenter) <= tolerance);
+      const usable = kept.length ? kept : fallbackChar ? [fallbackChar] : rects.slice(0, 1);
+      if (!usable.length) return;
+      const rect = unionClippedLineRect(document2, node.parentElement, usable);
+      if (!rect) {
+        overflowHiddenText = true;
+        return;
+      }
+      const minTop = Math.min(...usable.map((r) => r.top));
+      const maxBottom = Math.max(...usable.map((r) => r.bottom));
+      const verticalClipped = rect.top > minTop + 0.5 || rect.bottom < maxBottom - 0.5;
+      if (verticalClipped && (refCenter < rect.top - 0.5 || refCenter > rect.bottom + 0.5)) {
+        overflowHiddenText = true;
+        return;
+      }
+      const rawLeft = Math.min(...usable.map((r) => r.left));
+      const rawRight = Math.max(...usable.map((r) => r.right));
+      const hClipped = !directionRtl && (rect.left > rawLeft + 0.5 || rect.right < rawRight - 0.5);
+      let plausibleBoxes = 0;
+      if (hClipped) {
+        for (let i = from; i < to && plausibleBoxes < 3; i++) {
+          if (/\s/.test(value[i])) continue;
+          const b = charBox(i);
+          if (b && b.width > 0 && b.width <= Math.max(24, cssFontSize * 2.5)) plausibleBoxes++;
+        }
+      }
+      if (hClipped && plausibleBoxes > 0) {
+        const maxOverhang = Math.max(1.5, cssFontSize * 0.2);
+        const charVisible = (i) => {
+          if (/\s/.test(value[i])) return true;
+          const b = charBox(i);
+          if (!b || b.width > Math.max(24, cssFontSize * 2.5)) return true;
+          const cx = (b.left + b.right) / 2;
+          return b.left >= rect.left - 1 && b.right <= rect.right + maxOverhang && cx >= rect.left - 0.5 && cx <= rect.right + 0.5;
+        };
+        let firstKept = -1;
+        let lastKept = -1;
+        for (let i = from; i < to; i++) {
+          if (/\s/.test(value[i])) continue;
+          if (!charVisible(i)) {
+            if (firstKept === -1) continue;
+            break;
+          }
+          if (firstKept === -1) firstKept = i;
+          lastKept = i;
+        }
+        if (firstKept < 0 || lastKept < firstKept) {
+          overflowHiddenText = true;
+          return;
+        }
+        const textOut = normalizedText(value.slice(firstKept, lastKept + 1));
+        if (!textOut) {
+          overflowHiddenText = true;
+          return;
+        }
+        lastEmittedNonSpace = Math.max(lastEmittedNonSpace, lastKept);
+        const firstOrig = (() => {
+          for (let i = from; i < to; i++) if (!/\s/.test(value[i])) return i;
+          return from;
+        })();
+        const lastOrig = lastNonSpaceIn(from, to);
+        const droppedSome = firstKept > firstOrig || lastKept < lastOrig;
+        if (droppedSome) {
+          const firstBox = charBox(firstKept);
+          const lastBox = charBox(lastKept);
+          const lineLeft = firstBox ? Math.max(rect.left, firstBox.left) : rect.left;
+          const lineRight = lastBox ? Math.max(lineLeft + 1, lastBox.right) : rect.right;
+          lines.push({
+            text: textOut,
+            rect: {
+              x: lineLeft,
+              y: rect.top,
+              width: lineRight - lineLeft,
+              height: rect.height,
+              left: lineLeft,
+              right: lineRight,
+              top: rect.top,
+              bottom: rect.bottom
+            },
+            clipX: true
+          });
+          lineIndexSpans.push([firstKept, lastKept + 1]);
+          overflowHiddenText = true;
+          return;
+        }
+      }
+      const lastNs = lastNonSpaceIn(from, to);
+      if (lastNs >= 0) lastEmittedNonSpace = Math.max(lastEmittedNonSpace, lastNs);
+      lines.push({ text: baseText, rect });
+      lineIndexSpans.push([from, to]);
+    };
     if (!value.trim()) return { lines, complete: true };
     range.selectNodeContents(node);
     const initial = rectangles();
     if (!initial.length) return { lines, complete: true };
     if (initial.length === 1) {
-      const text = normalizedText(value);
-      if (text) lines.push({ text, rect: initial[0] });
+      pushLine(0, value.length, initial, centerY(initial[0]), Math.max(2, (initial[0].bottom - initial[0].top) * 0.5));
+      appendEllipsisIfClamped();
       return { lines, complete: true };
     }
     let start = 0;
@@ -632,40 +1559,71 @@
       checkpoint(options);
       while (start < value.length && /\s/.test(value[start])) start++;
       if (start >= value.length) break;
-      if (++iterations > initial.length + 8) {
+      if (++iterations > value.length + 8) {
         complete = false;
         break;
       }
-      range.setStart(node, start);
-      range.setEnd(node, value.length);
-      const remaining = rectangles();
+      const remaining = rectsFor(start, value.length);
       if (!remaining.length) {
-        if (normalizedText(value.slice(start))) complete = false;
+        if (normalizedText(value.slice(start))) overflowHiddenText = true;
         break;
       }
       if (remaining.length === 1) {
-        const text2 = normalizedText(value.slice(start));
-        if (text2) lines.push({ text: text2, rect: remaining[0] });
+        const refBox = charBox(start);
+        const refCenter = refBox ? centerY(refBox) : centerY(remaining[0]);
+        pushLine(start, value.length, remaining, refCenter, Math.max(2, remaining[0].height * 0.5), refBox);
         break;
       }
+      let fontSize = initial[0].height || 16;
+      try {
+        const parsed = Number.parseFloat(((_b = document2.defaultView) == null ? void 0 : _b.getComputedStyle(node.parentElement).fontSize) || "");
+        if (Number.isFinite(parsed) && parsed > 0) fontSize = parsed;
+      } catch (e) {
+      }
+      const firstBox = charBox(start);
+      const anchorCenter = firstBox ? centerY(firstBox) : centerY(remaining[0]);
+      let lineStep = Math.max(2, fontSize * 0.5);
+      for (let i = start + 1; i < Math.min(value.length, start + 120); i++) {
+        if (/\s/.test(value[i])) continue;
+        const delta = charCenter(i, anchorCenter) - anchorCenter;
+        if (delta > Math.max(2, fontSize * 0.2)) {
+          lineStep = delta;
+          break;
+        }
+      }
+      const threshold = anchorCenter + lineStep * 0.5;
       let low = start + 1;
       let high = value.length;
       while (low < high) {
         const middle = Math.floor((low + high) / 2);
-        range.setEnd(node, middle);
-        if (rectangles().length > 1) high = middle;
+        if (charCenter(middle - 1, anchorCenter) > threshold) high = middle;
         else low = middle + 1;
       }
-      const split = low;
-      const lineEnd = Math.max(start + 1, split - 1);
-      range.setEnd(node, lineEnd);
-      const lineRect = rectangles()[0];
-      const text = normalizedText(value.slice(start, lineEnd));
-      if (text && lineRect) lines.push({ text, rect: lineRect });
-      const next = split - 1;
-      start = next > start ? next : start + 1;
+      const reachedNextLine = low < value.length || charCenter(value.length - 1, anchorCenter) > threshold;
+      let lineEnd = reachedNextLine ? Math.max(start + 1, low - 1) : value.length;
+      while (lineEnd > start + 1 && charCenter(lineEnd - 1, anchorCenter) > threshold) lineEnd--;
+      if (lineEnd > start && lineEnd < value.length && /[\uD800-\uDBFF]/.test(value[lineEnd - 1]) && /[\uDC00-\uDFFF]/.test(value[lineEnd])) {
+        if (charCenter(lineEnd + 1, anchorCenter) <= threshold || lineEnd + 1 >= value.length) lineEnd++;
+        else lineEnd--;
+      }
+      while (lineEnd > start && /\s/.test(value[lineEnd - 1])) lineEnd--;
+      if (lineEnd <= start) lineEnd = Math.min(value.length, start + 1);
+      const lineRects = rectsFor(start, lineEnd);
+      pushLine(start, lineEnd, lineRects, anchorCenter, lineStep, firstBox);
+      start = lineEnd;
     }
+    appendEllipsisIfClamped();
     return { lines, complete };
+  }
+  function hasFixedOffset(element, view) {
+    let current = element;
+    while (current) {
+      const position = view.getComputedStyle(current).position;
+      if (position === "fixed" || position === "sticky") return true;
+      if (current === element.ownerDocument.body) break;
+      current = current.parentElement;
+    }
+    return false;
   }
   function collectVisualText(document2, options) {
     const view = document2.defaultView;
@@ -676,6 +1634,7 @@
       4
       /* NodeFilter.SHOW_TEXT */
     );
+    const fixedCache = /* @__PURE__ */ new WeakMap();
     let truncated = false;
     let nodes = 0;
     let characters = 0;
@@ -704,8 +1663,19 @@
         continue;
       }
       const fontSize = Number.parseFloat(style.fontSize);
+      if (!Number.isFinite(fontSize) || fontSize < 1) {
+        current = walker.nextNode();
+        continue;
+      }
       const weight = Number.parseInt(style.fontWeight, 10);
       const bold = /bold/i.test(style.fontWeight) || Number.isFinite(weight) && weight >= 600;
+      let fixedOffset = fixedCache.get(parent);
+      if (fixedOffset === void 0) {
+        fixedOffset = hasFixedOffset(parent, view);
+        fixedCache.set(parent, fixedOffset);
+      }
+      const offsetX = fixedOffset ? 0 : view.scrollX;
+      const offsetY = fixedOffset ? 0 : view.scrollY;
       const laidOut = textNodeLines(document2, current, options);
       if (!laidOut.complete) truncated = true;
       for (const line of laidOut.lines) {
@@ -713,8 +1683,9 @@
           truncated = true;
           break;
         }
-        let text = line.text.slice(0, MAX_VISUAL_TEXT_RUN_CHARS);
+        const text = truncateUtf16(line.text, MAX_VISUAL_TEXT_RUN_CHARS);
         if (text.length !== line.text.length) truncated = true;
+        if (!text.trim()) continue;
         if (characters + text.length > MAX_VISUAL_TEXT_CHARS) {
           truncated = true;
           break;
@@ -725,8 +1696,8 @@
         }
         runs.push({
           text,
-          x: line.rect.left + view.scrollX,
-          y: line.rect.top + view.scrollY,
+          x: line.rect.left + offsetX,
+          y: line.rect.top + offsetY,
           width: line.rect.width,
           height: line.rect.height,
           fontSize,
@@ -778,11 +1749,12 @@
         truncated = true;
         break;
       }
-      const text = run.text.slice(0, MAX_VISUAL_TEXT_RUN_CHARS);
+      const text = truncateUtf16(run.text, MAX_VISUAL_TEXT_RUN_CHARS);
       if (text.length !== run.text.length || totalCharacters + text.length > MAX_VISUAL_TEXT_CHARS) {
         truncated = true;
-        if (totalCharacters + text.length > MAX_VISUAL_TEXT_CHARS) break;
+        if (totalCharacters + text.length > MAX_VISUAL_TEXT_CHARS || !text.trim()) break;
       }
+      if (!text.trim()) continue;
       const placed = {
         text,
         x: rounded(left),
@@ -840,17 +1812,16 @@
     }
     return { slices, truncated: top < height - 1 };
   }
-  function checkpoint(options) {
-    var _a;
-    if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
-  }
-  function boundariesOf(document2, width, ratio = PDF_CONTENT_RATIO) {
+  function boundariesOf(document2, width, ratio = PDF_CONTENT_RATIO, options) {
     const view = document2.defaultView;
     if (!view || !document2.body) return [];
     const scrollY = view.scrollY || 0;
     const result = [];
     const maximumElementHeight = width * ratio * 1.1;
-    for (const element of Array.from(document2.body.querySelectorAll("*"))) {
+    const elements = Array.from(document2.body.querySelectorAll("*"));
+    for (let i = 0; i < elements.length; i++) {
+      if (options && i % 100 === 0) checkpoint(options);
+      const element = elements[i];
       if (element.matches(OWN_UI) || element.closest(OWN_UI)) continue;
       if (/^(IMG|PICTURE|VIDEO|CANVAS|SVG|H[1-6]|P|SPAN|SMALL|TIME|STRONG|EM|B|I)$/.test(element.tagName)) continue;
       const rect = element.getBoundingClientRect();
@@ -861,13 +1832,160 @@
     }
     return result;
   }
+  var STYLE_PROPERTIES = [
+    "display",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "float",
+    "clear",
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+    "box-sizing",
+    "aspect-ratio",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "font-stretch",
+    "line-height",
+    "letter-spacing",
+    "word-spacing",
+    "text-align",
+    "text-decoration",
+    "text-decoration-color",
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-transform",
+    "text-indent",
+    "text-shadow",
+    "white-space",
+    "word-break",
+    "overflow-wrap",
+    "tab-size",
+    "direction",
+    "unicode-bidi",
+    "color",
+    "background-color",
+    "background-image",
+    "background-position",
+    "background-repeat",
+    "background-size",
+    "background-origin",
+    "background-clip",
+    "background-attachment",
+    "background-blend-mode",
+    "border-top-width",
+    "border-top-style",
+    "border-top-color",
+    "border-right-width",
+    "border-right-style",
+    "border-right-color",
+    "border-bottom-width",
+    "border-bottom-style",
+    "border-bottom-color",
+    "border-left-width",
+    "border-left-style",
+    "border-left-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "border-collapse",
+    "border-spacing",
+    "box-shadow",
+    "opacity",
+    "visibility",
+    "z-index",
+    "overflow-x",
+    "overflow-y",
+    "clip",
+    "clip-path",
+    "mask-image",
+    "mask-size",
+    "mask-repeat",
+    "mask-position",
+    "filter",
+    "backdrop-filter",
+    "transform",
+    "transform-origin",
+    "transform-box",
+    "transform-style",
+    "perspective",
+    "perspective-origin",
+    "flex-direction",
+    "flex-wrap",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "align-items",
+    "align-self",
+    "align-content",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "order",
+    "gap",
+    "row-gap",
+    "column-gap",
+    "grid-template-columns",
+    "grid-template-rows",
+    "grid-column",
+    "grid-row",
+    "grid-auto-flow",
+    "grid-auto-columns",
+    "grid-auto-rows",
+    "object-fit",
+    "object-position",
+    "vertical-align",
+    "writing-mode",
+    "isolation",
+    "mix-blend-mode",
+    "list-style-type",
+    "list-style-position",
+    "list-style-image",
+    "table-layout",
+    "caption-side",
+    "empty-cells",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stop-color",
+    "stop-opacity",
+    "flood-color",
+    "flood-opacity",
+    "shape-rendering",
+    "paint-order",
+    "vector-effect",
+    "-webkit-line-clamp",
+    "-webkit-box-orient"
+  ];
   function cssText(style) {
     const declarations = [];
-    for (let index = 0; index < style.length; index++) {
-      const property = style.item(index);
-      if (!property || /^(animation|transition|scroll-behavior|caret-color)/.test(property)) continue;
+    for (const property of STYLE_PROPERTIES) {
       const value = style.getPropertyValue(property);
-      if (value) declarations.push(`${property}:${value}`);
+      if (value && value !== "normal") declarations.push(`${property}:${value}`);
     }
     declarations.push("animation:none", "transition:none", "content-visibility:visible", "caret-color:transparent", "overflow-anchor:none");
     return declarations.join(";");
@@ -878,32 +1996,136 @@
     if ((quote === '"' || quote === "'") && content.endsWith(quote)) return content.slice(1, -1);
     return null;
   }
-  function cloneVisual(document2, width, height, options, root = document2.body) {
+  function normalizedFallbackRootCss(width, height) {
+    return `display:block;position:static;left:auto;top:auto;margin:0;transform:none;box-sizing:border-box;width:${Math.ceil(width)}px;height:${Math.ceil(height)}px;max-width:none;max-height:none`;
+  }
+  function resolveSvgLength(raw, base, fallback) {
+    if (!raw) return fallback;
+    const value = Number.parseFloat(raw);
+    if (!Number.isFinite(value)) return fallback;
+    return raw.includes("%") ? value * base / 100 : value;
+  }
+  function svgViewport(element, fallbackW, fallbackH) {
+    const svg = element.closest("svg");
+    if (!svg) return { vw: fallbackW, vh: fallbackH };
+    const vb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+    if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) return { vw: vb[2], vh: vb[3] };
+    const box = svg.getBoundingClientRect();
+    const vw = Number.parseFloat(svg.getAttribute("width") || "") || box.width || fallbackW;
+    const vh = Number.parseFloat(svg.getAttribute("height") || "") || box.height || fallbackH;
+    return { vw: vw || fallbackW, vh: vh || fallbackH };
+  }
+  var externalSvgCache = /* @__PURE__ */ new Map();
+  function fetchExternalSvg(document2, url, options) {
+    const cached = externalSvgCache.get(url);
+    if (cached) return cached;
+    const promise = (async () => {
+      var _a;
+      try {
+        const response = await rawRequest(__spreadProps(__spreadValues({
+          method: "GET",
+          url,
+          timeout: 8e3,
+          anonymous: true
+        }, options.signal ? { signal: options.signal } : {}), {
+          headers: { Accept: "image/svg+xml,application/xml,text/xml,*/*;q=0.5" }
+        }));
+        if (response.status < 200 || response.status >= 300) return null;
+        const text = response.responseText || (typeof response.response === "string" ? response.response : "");
+        if (!text || text.length > 5 * 1024 * 1024) return null;
+        const Parser = ((_a = document2.defaultView) == null ? void 0 : _a.DOMParser) || DOMParser;
+        const parsed = new Parser().parseFromString(text, "image/svg+xml");
+        if (parsed.querySelector("parsererror")) return null;
+        const byId = /* @__PURE__ */ new Map();
+        for (const el of Array.from(parsed.getElementsByTagName("*"))) {
+          const id = el.getAttribute("id");
+          if (id && !byId.has(id)) byId.set(id, el);
+        }
+        return byId;
+      } catch (e) {
+        return null;
+      }
+    })();
+    externalSvgCache.set(url, promise);
+    if (externalSvgCache.size > 32) {
+      const oldest = externalSvgCache.keys().next().value;
+      if (oldest && oldest !== url) externalSvgCache.delete(oldest);
+    }
+    return promise;
+  }
+  async function resolveExternalUses(document2, root, options, warnings) {
+    const externalUses = /* @__PURE__ */ new Map();
+    const list = [];
+    if (root.tagName.toLowerCase() === "use") list.push(root);
+    list.push(...Array.from(root.querySelectorAll("use")));
+    const byUrl = /* @__PURE__ */ new Map();
+    let failures = 0;
+    for (const use of list) {
+      checkpoint(options);
+      const raw = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
+      if (!raw || raw.startsWith("#")) continue;
+      try {
+        const parsed = new URL(raw, document2.baseURI);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          failures++;
+          continue;
+        }
+        let id = "";
+        try {
+          id = decodeURIComponent(parsed.hash.slice(1));
+        } catch (e) {
+          failures++;
+          continue;
+        }
+        parsed.hash = "";
+        if (!byUrl.has(parsed.href)) byUrl.set(parsed.href, fetchExternalSvg(document2, parsed.href, options));
+        const byId = await byUrl.get(parsed.href);
+        const target = (byId == null ? void 0 : byId.get(id)) || null;
+        if (target) externalUses.set(use, target);
+        else failures++;
+      } catch (e) {
+        failures++;
+      }
+    }
+    if (failures) warnings.push("\u90E8\u5206\u5916\u90E8 SVG \u56FE\u6807\u56E0\u8DE8\u57DF/\u6765\u6E90\u4E0D\u53EF\u8FBE\u672A\u5185\u8054");
+    return externalUses;
+  }
+  function cloneVisual(document2, width, height, options, root = document2.body, externalUses = /* @__PURE__ */ new Map(), warnings = []) {
     const view = document2.defaultView;
     if (!view || !root) throw new Error("EMPTY_PAGE");
     const resources = /* @__PURE__ */ new Map();
     const tokensByUrl = /* @__PURE__ */ new Map();
     let resourceCount = 0;
+    let useNodeBudget = MAX_USE_EXPANDED_NODES;
+    let useBudgetWarned = false;
+    let localUseWarned = false;
+    const rootRect = root.getBoundingClientRect();
+    const isLocalRoot = root !== document2.body;
     const tokenFor = (url) => {
       const existing = tokensByUrl.get(url);
       if (existing) return existing;
       if (resourceCount >= MAX_INLINE_RESOURCES) throw new Error("TOO_LARGE");
-      const token2 = `data:application/x-pdf-blitzkrieg,${resourceCount++}`;
+      const token2 = `data:application/x-pdf-blitzkrieg,${resourceCount++};end`;
       resources.set(token2, url);
       tokensByUrl.set(url, token2);
       return token2;
     };
     const absoluteUrl = (raw) => raw.startsWith("data:") ? raw : new URL(raw, document2.baseURI).href;
-    const replaceUrls = (css) => css.replace(/url\(\s*(["']?)(.*?)\1\s*\)/gi, (match, _quote, raw) => {
+    const replaceUrls = (css) => css.includes("url(") ? css.replace(/url\(\s*(["']?)(.*?)\1\s*\)/gi, (match, _quote, raw) => {
       if (!raw || raw.startsWith("#")) return match;
       try {
         return `url("${tokenFor(absoluteUrl(raw))}")`;
       } catch (e) {
         return "none";
       }
-    });
-    const applyStyle = (source, target, pseudo) => {
-      const computed = view.getComputedStyle(source, pseudo || null);
+    }) : css;
+    const applyStyle = (source, target, pseudo, inUse = false) => {
+      let computed;
+      try {
+        computed = view.getComputedStyle(source, pseudo || null);
+      } catch (e) {
+        return;
+      }
       if (computed.display === "none") {
         target.setAttribute("style", "display:none");
         return;
@@ -911,18 +2133,101 @@
       let css = replaceUrls(cssText(computed));
       if (computed.position === "fixed" || computed.position === "sticky") {
         const rect = source.getBoundingClientRect();
-        css += `;position:absolute;left:${rect.left + view.scrollX}px;top:${rect.top + view.scrollY}px;right:auto;bottom:auto`;
+        const left = isLocalRoot ? rect.left - rootRect.left : rect.left;
+        const top = isLocalRoot ? rect.top - rootRect.top : rect.top;
+        css += `;position:absolute;left:${rounded(left)}px;top:${rounded(top)}px;right:auto;bottom:auto`;
       }
       target.setAttribute("style", css);
+      if (inUse && target.namespaceURI === SVG_NS) {
+        const hasExplicitFill = source.hasAttribute("fill") && source.getAttribute("fill") !== "currentColor" || /(^|;)\s*fill\s*:/i.test(source.getAttribute("style") || "");
+        if (source.getAttribute("fill") === "currentColor" || !hasExplicitFill) {
+          target.style.removeProperty("fill");
+          target.setAttribute("fill", "currentColor");
+        }
+        const hasExplicitColor = source.hasAttribute("color") || /(^|;)\s*color\s*:/i.test(source.getAttribute("style") || "");
+        if (!hasExplicitColor) target.style.removeProperty("color");
+      }
     };
-    const cloneNode = (source) => {
+    const initialCtx = { usePath: /* @__PURE__ */ new Set(), inUse: false, useDepth: 0 };
+    const cloneNode = (source, ctx = initialCtx) => {
       checkpoint(options);
+      if (ctx.inUse && useNodeBudget-- <= 0) {
+        if (!useBudgetWarned) {
+          warnings.push("SVG \u56FE\u6807\u5F15\u7528\u5C55\u5F00\u8D85\u8FC7\u8282\u70B9\u9884\u7B97\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u5C55\u5F00");
+          useBudgetWarned = true;
+        }
+        return null;
+      }
       if (source.nodeType === view.Node.TEXT_NODE) return document2.createTextNode(source.textContent || "");
       if (source.nodeType !== view.Node.ELEMENT_NODE) return null;
       const element = source;
       const tag = element.tagName.toLowerCase();
       if (["script", "style", "noscript", "link", "meta", "base", "iframe", "object", "embed", "source"].includes(tag)) return null;
-      if (element.matches(OWN_UI) || element.closest(OWN_UI) || element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true") return null;
+      if (element !== root && (element.matches(OWN_UI) || element.hasAttribute("hidden"))) return null;
+      if (tag === "use") {
+        const wrapper2 = document2.createElementNS(SVG_NS, "g");
+        applyStyle(element, wrapper2, void 0, ctx.inUse);
+        const wrapperStyle = wrapper2.style;
+        let cssTransform = "";
+        if (wrapperStyle && typeof wrapperStyle.getPropertyValue === "function") {
+          cssTransform = wrapperStyle.getPropertyValue("transform");
+          if (cssTransform && cssTransform !== "none") wrapperStyle.removeProperty("transform");
+          else cssTransform = "";
+        }
+        const useComputed = (() => {
+          try {
+            return view.getComputedStyle(element);
+          } catch (e) {
+            return null;
+          }
+        })();
+        if (useComputed && wrapperStyle) wrapperStyle.setProperty("color", useComputed.color);
+        const existingTransform = wrapper2.getAttribute("transform") || "";
+        if (existingTransform || cssTransform) wrapper2.setAttribute("transform", `${existingTransform} ${cssTransform}`.trim());
+        const raw = element.getAttribute("href") || element.getAttribute("xlink:href") || "";
+        let reference = null;
+        if (raw.startsWith("#")) reference = document2.getElementById(raw.slice(1));
+        else reference = externalUses.get(element) || null;
+        const cycle = Boolean(reference && (reference === element || reference.contains(element) || ctx.usePath.has(reference)));
+        if (!reference || cycle || ctx.useDepth >= MAX_USE_DEPTH || useNodeBudget <= 0) {
+          if (ctx.useDepth >= MAX_USE_DEPTH || useNodeBudget <= 0) {
+            if (!useBudgetWarned) {
+              warnings.push("SVG \u56FE\u6807\u5F15\u7528\u5D4C\u5957\u8FC7\u6DF1\u6216\u8FC7\u5927\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u5C55\u5F00");
+              useBudgetWarned = true;
+            }
+          } else if (raw.startsWith("#") && !localUseWarned) {
+            warnings.push(cycle ? "\u90E8\u5206\u5FAA\u73AF\u5F15\u7528 SVG \u56FE\u6807\u5DF2\u8DF3\u8FC7\u5C55\u5F00" : "\u90E8\u5206\u672C\u5730 SVG \u56FE\u6807\u76EE\u6807\u4E0D\u5B58\u5728\uFF0C\u5DF2\u8DF3\u8FC7\u7A7A\u767D\u5F15\u7528");
+            localUseWarned = true;
+          }
+          return wrapper2;
+        }
+        const inner = document2.createElementNS(SVG_NS, "g");
+        wrapper2.append(inner);
+        const { vw, vh } = svgViewport(element, width, height);
+        const x = resolveSvgLength(element.getAttribute("x"), vw, 0);
+        const y = resolveSvgLength(element.getAttribute("y"), vh, 0);
+        const nextCtx = { usePath: new Set(ctx.usePath).add(reference), inUse: true, useDepth: ctx.useDepth + 1 };
+        if (reference.tagName.toLowerCase() === "symbol") {
+          const viewBox = (reference.getAttribute("viewBox") || "").split(/[\s,]+/).map(Number.parseFloat);
+          const hasViewBox = viewBox.length === 4 && viewBox.every(Number.isFinite) && viewBox[2] > 0 && viewBox[3] > 0;
+          const w = resolveSvgLength(element.getAttribute("width"), vw, vw);
+          const h = resolveSvgLength(element.getAttribute("height"), vh, vh);
+          const scaleX = hasViewBox && w > 0 ? w / viewBox[2] : 1;
+          const scaleY = hasViewBox && h > 0 ? h / viewBox[3] : 1;
+          const tx = x - (hasViewBox ? scaleX * viewBox[0] : 0);
+          const ty = y - (hasViewBox ? scaleY * viewBox[1] : 0);
+          inner.setAttribute("transform", `translate(${rounded(tx)} ${rounded(ty)})` + (scaleX !== 1 || scaleY !== 1 ? ` scale(${rounded(scaleX)} ${rounded(scaleY)})` : ""));
+          for (const child of Array.from(reference.childNodes)) {
+            const cloned = cloneNode(child, nextCtx);
+            if (cloned) inner.append(cloned);
+          }
+        } else {
+          if (x || y) inner.setAttribute("transform", `translate(${rounded(x)} ${rounded(y)})`);
+          const expanded = cloneNode(reference, nextCtx);
+          if (expanded) inner.append(expanded);
+        }
+        return wrapper2;
+      }
       let target;
       if (tag === "canvas") {
         target = document2.createElementNS(XHTML_NS, "img");
@@ -951,7 +2256,7 @@
           target.setAttribute(attribute.name, attribute.value);
         }
       }
-      applyStyle(element, target);
+      applyStyle(element, target, void 0, ctx.inUse);
       if (tag === "img") {
         const image = element;
         const sourceUrl = imageSource(image);
@@ -976,12 +2281,6 @@
           }
         }
       }
-      if (tag === "use") {
-        for (const name of ["href", "xlink:href"]) {
-          const raw = target.getAttribute(name) || "";
-          if (raw && !raw.startsWith("#")) target.removeAttribute(name);
-        }
-      }
       if (tag === "input") {
         const input = element;
         target.setAttribute("value", input.value);
@@ -993,32 +2292,43 @@
         if (element.selected) target.setAttribute("selected", "selected");
         else target.removeAttribute("selected");
       }
-      const before = (() => {
-        const style = view.getComputedStyle(element, "::before");
-        const text = pseudoText(style.content);
-        if (text === null || style.display === "none") return null;
-        const span = document2.createElementNS(XHTML_NS, "span");
-        span.textContent = text;
-        applyStyle(element, span, "::before");
-        return span;
-      })();
-      if (before) target.append(before);
+      if (element.namespaceURI !== SVG_NS) {
+        try {
+          const beforeStyle = view.getComputedStyle(element, "::before");
+          const text = pseudoText(beforeStyle.content);
+          if (text !== null && beforeStyle.display !== "none") {
+            const span = document2.createElementNS(XHTML_NS, "span");
+            span.textContent = text;
+            applyStyle(element, span, "::before", ctx.inUse);
+            target.append(span);
+          }
+        } catch (e) {
+        }
+      }
       for (const child of Array.from(element.childNodes)) {
-        const cloned = cloneNode(child);
+        const cloned = cloneNode(child, ctx);
         if (cloned) target.append(cloned);
       }
-      const afterStyle = view.getComputedStyle(element, "::after");
-      const afterText = pseudoText(afterStyle.content);
-      if (afterText !== null && afterStyle.display !== "none") {
-        const after = document2.createElementNS(XHTML_NS, "span");
-        after.textContent = afterText;
-        applyStyle(element, after, "::after");
-        target.append(after);
+      if (element.namespaceURI !== SVG_NS) {
+        try {
+          const afterStyle = view.getComputedStyle(element, "::after");
+          const afterText = pseudoText(afterStyle.content);
+          if (afterText !== null && afterStyle.display !== "none") {
+            const after = document2.createElementNS(XHTML_NS, "span");
+            after.textContent = afterText;
+            applyStyle(element, after, "::after", ctx.inUse);
+            target.append(after);
+          }
+        } catch (e) {
+        }
       }
       return target;
     };
     const body = cloneNode(root);
     if (!body) throw new Error("EMPTY_PAGE");
+    if (isLocalRoot) {
+      body.setAttribute("style", `${body.getAttribute("style") || ""};${normalizedFallbackRootCss(rootRect.width, rootRect.height)}`);
+    }
     if (options.decorationOnly) while (body.firstChild) body.removeChild(body.firstChild);
     const wrapper = document2.createElementNS(XHTML_NS, "div");
     const bodyBackground = view.getComputedStyle(document2.body).backgroundColor;
@@ -1026,11 +2336,11 @@
     const background = bodyBackground && bodyBackground !== "transparent" && bodyBackground !== "rgba(0, 0, 0, 0)" ? bodyBackground : htmlBackground;
     wrapper.setAttribute("style", `box-sizing:border-box;width:${width}px;min-height:${height}px;margin:0;padding:0;background-color:${options.transparentBackground ? "transparent" : background || "#fff"}`);
     wrapper.append(body);
-    return { clone: wrapper, resources };
+    return { clone: wrapper, resources, warnings };
   }
-  async function normalizeImageResource(document2, resource) {
+  async function normalizeImageResource(document2, resource, options = {}) {
     if (resource.mime !== "image/avif") return resource;
-    const image = await loadImage(document2, `data:${resource.mime};base64,${resource.data}`);
+    const image = await loadImage(document2, `data:${resource.mime};base64,${resource.data}`, options);
     const sourceWidth = image.naturalWidth;
     const sourceHeight = image.naturalHeight;
     if (!(sourceWidth > 0 && sourceHeight > 0)) throw new Error("INVALID_IMAGE");
@@ -1038,13 +2348,14 @@
       1,
       4096 / sourceWidth,
       4096 / sourceHeight,
-      Math.sqrt(16e6 / (sourceWidth * sourceHeight))
+      Math.sqrt(MAX_LOCAL_RASTER_PIXELS / (sourceWidth * sourceHeight))
     );
     if (!Number.isFinite(scale) || scale <= 0) throw new Error("IMAGE_TOO_LARGE");
     const canvas = document2.createElement("canvas");
     canvas.width = Math.max(1, Math.floor(sourceWidth * scale));
     canvas.height = Math.max(1, Math.floor(sourceHeight * scale));
     try {
+      checkpoint(options);
       const context = canvas.getContext("2d", { alpha: false });
       if (!context) throw new Error("VISUAL_RENDER_FAILED");
       context.fillStyle = "#fff";
@@ -1056,9 +2367,9 @@
       canvas.height = 1;
     }
   }
-  async function browserImageData(document2, url) {
-    const resource = await imageResource({ ref: "img://visual-source", url, widthHint: 800 }, { allowBrowserFormats: true });
-    const normalized = await normalizeImageResource(document2, resource);
+  async function browserImageData(document2, url, options) {
+    const resource = await imageResource({ ref: "img://visual-source", url, widthHint: 800 }, { allowBrowserFormats: true, signal: options.signal });
+    const normalized = await normalizeImageResource(document2, resource, options);
     return `data:${normalized.mime};base64,${normalized.data}`;
   }
   async function inlineResources(clone, options, warnings) {
@@ -1068,11 +2379,13 @@
     let completed = 0;
     let failures = 0;
     let totalCharacters = 0;
+    let fatal = false;
     const fetchOne = (url) => {
       const cached = cache.get(url);
       if (cached) return cached;
-      const promise = browserImageData(clone.clone.ownerDocument, url).catch((error) => {
+      const promise = browserImageData(clone.clone.ownerDocument, url, options).catch((error) => {
         if (error instanceof Error && error.message === "CANCELLED") throw error;
+        checkpoint(options);
         failures++;
         return TRANSPARENT_PIXEL;
       });
@@ -1082,66 +2395,130 @@
     const replacements = /* @__PURE__ */ new Map();
     const worker = async () => {
       var _a;
-      while (cursor < entries.length) {
-        checkpoint(options);
-        const index = cursor++;
-        const [token2, url] = entries[index];
-        const data = await fetchOne(url);
-        checkpoint(options);
-        replacements.set(token2, data);
-        totalCharacters += data.length;
-        if (totalCharacters > MAX_INLINE_RESOURCE_CHARS) throw new Error("TOO_LARGE");
-        completed++;
-        (_a = options.onProgress) == null ? void 0 : _a.call(options, completed, entries.length, "resources");
+      while (!fatal && cursor < entries.length) {
+        try {
+          checkpoint(options);
+          const index = cursor++;
+          const [token2, url] = entries[index];
+          const data = await fetchOne(url);
+          checkpoint(options);
+          replacements.set(token2, data);
+          totalCharacters += data.length;
+          if (totalCharacters > MAX_INLINE_RESOURCE_CHARS) throw new Error("TOO_LARGE");
+          completed++;
+          (_a = options.onProgress) == null ? void 0 : _a.call(options, completed, entries.length, "resources");
+        } catch (error) {
+          fatal = true;
+          throw error;
+        }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4, entries.length) }, worker));
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, entries.length) }, worker));
+    } catch (error) {
+      for (const promise of cache.values()) void promise.catch(() => void 0);
+      throw error;
+    }
     if (failures) warnings.push(`${failures} \u4E2A\u89C6\u89C9\u8D44\u6E90\u5730\u5740\u4E0D\u53EF\u7528\uFF0C\u5DF2\u4FDD\u7559\u5176\u5E03\u5C40\u4F4D\u7F6E`);
-    let xml = new XMLSerializer().serializeToString(clone.clone);
-    for (const [token2, data] of replacements) xml = xml.split(token2).join(data);
+    const xml = new XMLSerializer().serializeToString(clone.clone).replace(/data:application\/x-pdf-blitzkrieg,\d+;end/g, (token2) => {
+      var _a;
+      return (_a = replacements.get(token2)) != null ? _a : TRANSPARENT_PIXEL;
+    });
     clone.resources.clear();
     clone.xml = xml;
   }
-  function loadImage(document2, url) {
+  function loadImage(document2, url, options) {
     return new Promise((resolve, reject) => {
-      var _a;
+      var _a, _b;
       const ImageConstructor = (_a = document2.defaultView) == null ? void 0 : _a.Image;
       if (!ImageConstructor) {
         reject(new Error("VISUAL_RENDER_FAILED"));
         return;
       }
+      const signal = options == null ? void 0 : options.signal;
+      if ((signal == null ? void 0 : signal.aborted) || ((_b = options == null ? void 0 : options.shouldCancel) == null ? void 0 : _b.call(options))) {
+        reject(new Error("CANCELLED"));
+        return;
+      }
       const image = new ImageConstructor();
       let settled = false;
       const timer = setTimeout(() => finish(new Error("VISUAL_RENDER_FAILED")), 2e4);
+      const onAbort = () => finish(new Error("CANCELLED"));
       const finish = (error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal == null ? void 0 : signal.removeEventListener("abort", onAbort);
         image.onload = null;
         image.onerror = null;
         if (error) reject(error);
         else resolve(image);
       };
+      signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
       image.onload = () => finish();
       image.onerror = () => finish(new Error("VISUAL_RENDER_FAILED"));
       image.src = url;
     });
   }
-  async function renderSlice(document2, xml, width, totalHeight, slice, scale, transparent = false) {
+  function sliceSvgDataUrl(xml, width, totalHeight, top, height, outW, outH) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${outW}" height="${outH}" viewBox="0 ${top} ${width} ${height}"><foreignObject x="0" y="0" width="${width}" height="${totalHeight}">${xml}</foreignObject></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+  function makeOutputCanvas(document2, width, height, scale, transparent) {
     const output = document2.createElement("canvas");
     output.width = Math.max(1, Math.floor(width * scale));
-    output.height = Math.max(1, Math.floor(slice.height * scale));
+    output.height = Math.max(1, Math.floor(height * scale));
     const context = output.getContext("2d", { alpha: transparent });
     if (!context) throw new Error("VISUAL_RENDER_FAILED");
     if (!transparent) {
       context.fillStyle = "#fff";
       context.fillRect(0, 0, output.width, output.height);
     }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${output.width}" height="${output.height}" viewBox="0 ${slice.top} ${width} ${slice.height}"><foreignObject x="0" y="0" width="${width}" height="${totalHeight}">${xml}</foreignObject></svg>`;
-    const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    return output;
+  }
+  async function renderSlice(document2, xml, width, totalHeight, slice, scale, transparent = false) {
+    const output = makeOutputCanvas(document2, width, slice.height, scale, transparent);
+    const context = output.getContext("2d", { alpha: transparent });
+    const url = sliceSvgDataUrl(xml, width, totalHeight, slice.top, slice.height, output.width, output.height);
     const image = await loadImage(document2, url);
     context.drawImage(image, 0, 0, output.width, output.height);
     return output;
+  }
+  async function renderVisualSlicesChunked(document2, xml, width, totalHeight, slices, scale) {
+    const result = [];
+    let index = 0;
+    while (index < slices.length) {
+      const chunkStart = index;
+      const chunkTop = slices[index].top;
+      let chunkEnd = slices[index].top + slices[index].height;
+      index++;
+      while (index < slices.length) {
+        const nextEnd = slices[index].top + slices[index].height;
+        if (nextEnd - chunkTop > MAX_RENDER_CHUNK_HEIGHT || (nextEnd - chunkTop) * width * scale * scale > MAX_LOCAL_RASTER_PIXELS) break;
+        chunkEnd = nextEnd;
+        index++;
+      }
+      const chunkHeight = chunkEnd - chunkTop;
+      const chunkW = Math.max(1, Math.round(width * scale));
+      const chunkH = Math.max(1, Math.round(chunkHeight * scale));
+      const url = sliceSvgDataUrl(xml, width, totalHeight, chunkTop, chunkHeight, chunkW, chunkH);
+      const image = await loadImage(document2, url);
+      try {
+        for (let s = chunkStart; s < index; s++) {
+          const slice = slices[s];
+          const canvas = makeOutputCanvas(document2, width, slice.height, scale, false);
+          const context = canvas.getContext("2d", { alpha: false });
+          const scaleY = image.naturalHeight / chunkHeight;
+          const sy = Math.max(0, (slice.top - chunkTop) * scaleY);
+          const sh = Math.min(image.naturalHeight - sy, slice.height * scaleY);
+          context.drawImage(image, 0, sy, image.naturalWidth, Math.max(1e-6, sh), 0, 0, canvas.width, canvas.height);
+          result.push(canvas);
+        }
+      } finally {
+        image.src = "";
+      }
+    }
+    return result;
   }
   function encodedJpeg(canvas) {
     let data = "";
@@ -1151,66 +2528,101 @@
     }
     throw new Error("TOO_LARGE");
   }
-  function encodedPng(canvas) {
+  function pngWithinLimit(canvas) {
     const data = canvas.toDataURL("image/png").split(",", 2)[1] || "";
-    if (!data || data.length * 3 / 4 > 5 * 1024 * 1024) throw new Error("TOO_LARGE");
-    return { mime: "image/png", data };
+    if (data && data.length * 3 / 4 <= 5 * 1024 * 1024) return { mime: "image/png", data };
+    return null;
+  }
+  function encodedPng(document2, canvas) {
+    const direct = pngWithinLimit(canvas);
+    if (direct) return direct;
+    for (const factor of [0.75, 0.5]) {
+      const scaled = document2.createElement("canvas");
+      scaled.width = Math.max(1, Math.round(canvas.width * factor));
+      scaled.height = Math.max(1, Math.round(canvas.height * factor));
+      try {
+        const context = scaled.getContext("2d");
+        if (!context) break;
+        context.drawImage(canvas, 0, 0, scaled.width, scaled.height);
+        const result = pngWithinLimit(scaled);
+        if (result) return result;
+      } finally {
+        scaled.width = 1;
+        scaled.height = 1;
+      }
+    }
+    throw new Error("ELEMENT_TOO_LARGE");
   }
   async function rasterizeIndependentElement(document2, element, options = {}) {
     const view = document2.defaultView;
     if (!view) throw new Error("EMPTY_PAGE");
+    checkpoint(options);
     const rect = element.getBoundingClientRect();
     const width = Math.ceil(rect.width);
     const height = Math.ceil(rect.height);
     if (width < 1 || height < 1) throw new Error("EMPTY_IMAGE");
-    const scaleLimit = Math.min(2, 4096 / width, 8192 / height, Math.sqrt(16e6 / (width * height)));
+    const scaleLimit = Math.min(2, 4096 / width, 8192 / height, Math.sqrt(MAX_LOCAL_RASTER_PIXELS / (width * height)));
     const scale = Math.min(Math.max(0.75, Math.min(view.devicePixelRatio || 1, 2)), scaleLimit);
-    if (!Number.isFinite(scale) || scale < 0.75) throw new Error("TOO_LARGE");
-    const localOptions = __spreadProps(__spreadValues({}, options), { transparentBackground: true });
-    const cloned = cloneVisual(document2, width, height, localOptions, element);
+    if (!Number.isFinite(scale) || scale < 0.75) throw new Error("ELEMENT_TOO_LARGE");
     const warnings = [];
+    const localOptions = __spreadProps(__spreadValues({}, options), { transparentBackground: true });
+    const externalUses = await resolveExternalUses(document2, element, localOptions, warnings);
+    const cloned = cloneVisual(document2, width, height, localOptions, element, externalUses, warnings);
     await inlineResources(cloned, localOptions, warnings);
     if (!cloned.xml) throw new Error("VISUAL_RENDER_FAILED");
     const canvas = await renderSlice(document2, cloned.xml, width, height, { top: 0, height }, scale, true);
     try {
-      return encodedPng(canvas);
+      checkpoint(localOptions);
+      if (mostlyBlank(document2, canvas, true)) throw new Error("EMPTY_IMAGE");
+      const resource = encodedPng(document2, canvas);
+      return warnings.length ? __spreadProps(__spreadValues({}, resource), { warnings }) : resource;
     } finally {
       canvas.width = 1;
       canvas.height = 1;
     }
   }
-  function mostlyBlank(document2, canvas) {
+  function mostlyBlank(document2, canvas, transparent = false) {
     const sample = document2.createElement("canvas");
     sample.width = 96;
     sample.height = 96;
-    const context = sample.getContext("2d", { alpha: false, willReadFrequently: true });
+    const context = sample.getContext("2d", { alpha: transparent, willReadFrequently: true });
     if (!context) return true;
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, sample.width, sample.height);
+    if (!transparent) {
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, sample.width, sample.height);
+    } else {
+      context.clearRect(0, 0, sample.width, sample.height);
+    }
     context.drawImage(canvas, 0, 0, sample.width, sample.height);
     const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
     let nonWhite = 0;
+    let opaque = 0;
     let samples = 0;
     for (let index = 0; index < pixels.length; index += 4) {
       samples++;
       if (pixels[index] < 245 || pixels[index + 1] < 245 || pixels[index + 2] < 245) nonWhite++;
+      if (pixels[index + 3] > 16) opaque++;
     }
-    const blank = samples > 0 && nonWhite / samples < 1e-3;
+    const blank = transparent ? opaque < 4 : samples > 0 && nonWhite / samples < 1e-3;
     sample.width = 1;
     sample.height = 1;
     return blank;
   }
   async function captureVisualDocument(document2, options = {}) {
-    var _a, _b;
+    const width = capturePageWidth(document2);
+    return withExpandedPage(document2, (expanded) => captureVisualDocumentExpanded(document2, options, expanded, width));
+  }
+  async function captureVisualDocumentExpanded(document2, options = {}, expanded = false, width = capturePageWidth(document2)) {
+    var _a, _b, _c;
     const view = document2.defaultView;
     if (!view || !document2.body) throw new Error("EMPTY_PAGE");
-    const width = Math.ceil(Math.max(document2.documentElement.scrollWidth, document2.body.scrollWidth, view.innerWidth));
     const bodyRect = document2.body.getBoundingClientRect();
-    const height = Math.ceil(Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY));
+    const bodyHeight = expanded ? Math.max(document2.documentElement.scrollHeight, bodyRect.bottom + view.scrollY) : Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY);
+    const height = Math.ceil(bodyHeight >= 1 ? bodyHeight : document2.documentElement.scrollHeight);
     if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
     checkpoint(options);
-    const plan = planVisualSlices(width, height, boundariesOf(document2, width), options.maxPages, options.contentRatio);
+    const plan = planVisualSlices(width, height, boundariesOf(document2, width, options.contentRatio, options), options.maxPages, options.contentRatio);
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
     const warnings = [];
     if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u89C6\u89C9\u5FEB\u7167\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
@@ -1222,7 +2634,8 @@
     if (collectedText.hasVisibleText && collectedText.runs.length === 0) {
       warnings.push("\u672A\u80FD\u8BFB\u53D6\u53EF\u89C1\u6587\u5B57\u5750\u6807\uFF0C\u5F53\u524D PDF \u53EF\u80FD\u6CA1\u6709\u53EF\u9009\u62E9\u6587\u672C");
     }
-    const cloned = cloneVisual(document2, width, height, options);
+    const externalUses = await resolveExternalUses(document2, document2.body, options, warnings);
+    const cloned = cloneVisual(document2, width, height, options, document2.body, externalUses, warnings);
     await inlineResources(cloned, options, warnings);
     if (!cloned.xml) throw new Error("VISUAL_RENDER_FAILED");
     const maxSliceHeight = Math.max(...plan.slices.map((slice) => slice.height));
@@ -1235,15 +2648,16 @@
     const desiredScale = Math.max(0.75, Math.min(view.devicePixelRatio || 1, 2));
     const scale = Math.min(desiredScale, scaleLimit);
     if (!Number.isFinite(scale) || scale < 0.75) throw new Error("TOO_LARGE");
+    const canvases = await renderVisualSlicesChunked(document2, cloned.xml, width, height, plan.slices, scale);
     const pages = [];
     const resources = {};
     let totalCharacters = 0;
     let nonBlank = 0;
-    for (let index = 0; index < plan.slices.length; index++) {
-      checkpoint(options);
-      const canvas = await renderSlice(document2, cloned.xml, width, height, plan.slices[index], scale);
-      try {
+    const widthHint = Math.min(8192, Math.max(16, Math.round((_a = options.contentWidth) != null ? _a : 499)));
+    try {
+      for (let index = 0; index < canvases.length; index++) {
         checkpoint(options);
+        const canvas = canvases[index];
         if (!mostlyBlank(document2, canvas)) nonBlank++;
         const resource = encodedJpeg(canvas);
         totalCharacters += resource.data.length;
@@ -1253,13 +2667,15 @@
         pages.push({ blocks: [{
           type: "image",
           ref,
-          widthHint: 499,
+          widthHint,
           sourceWidth: width,
           sourceHeight: plan.slices[index].height,
           textRuns: visualText.slices[index]
         }] });
-        (_a = options.onProgress) == null ? void 0 : _a.call(options, index + 1, plan.slices.length, "pages");
-      } finally {
+        (_b = options.onProgress) == null ? void 0 : _b.call(options, index + 1, plan.slices.length, "pages");
+      }
+    } finally {
+      for (const canvas of canvases) {
         canvas.width = 1;
         canvas.height = 1;
       }
@@ -1269,7 +2685,7 @@
       contract: {
         contract: "pdf-blitzkrieg/page-content",
         version: 1,
-        meta: { title: document2.title.trim().slice(0, 300) || "Untitled", sourceUrl: ((_b = document2.location) == null ? void 0 : _b.href) || "", createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "visual" },
+        meta: { title: document2.title.trim().slice(0, 300) || "Untitled", sourceUrl: ((_c = document2.location) == null ? void 0 : _c.href) || "", createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "visual" },
         pages,
         resources
       },
@@ -1288,13 +2704,156 @@
   var MAX_LOCAL_FALLBACKS = 300;
   var MAX_TOTAL_IMAGE_CHARS2 = 44 * 1024 * 1024;
   var MAX_STRUCTURED_LINKS = 1e4;
+  var MAX_STRUCTURED_LINKS_PER_PAGE = 1e3;
   var MAX_STRUCTURED_FRAGMENTS = 3e4;
   var MAX_LINK_FRAGMENTS_PER_LINK = 64;
   var MAX_STRUCTURED_DESTINATIONS = 5e3;
+  var MAX_STRUCTURED_DESTINATIONS_PER_PAGE = 500;
   var MAX_LINK_URI_CHARS = 8192;
+  var MAX_STRUCTURED_TEXT_LINE_CHARS = 2e3;
   var OWN_UI2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  function truncateUtf162(value, max) {
+    if (value.length <= max) return value;
+    const sliced = value.slice(0, max);
+    return /[\uD800-\uDBFF]$/.test(sliced) ? sliced.slice(0, -1) : sliced;
+  }
+  var FINAL_SLICE_OVERFLOW_RATIO = 0.08;
+  function planStructuredSlices(sourceHeight, idealHeight, boundaries, maxPages = MAX_STRUCTURED_PAGES, protectedSpans = [], options = {}) {
+    if (!Number.isFinite(sourceHeight) || sourceHeight < 1) return { slices: [], truncated: false, linesCut: 0 };
+    if (!Number.isFinite(idealHeight) || idealHeight <= 0) throw new Error("EMPTY_PAGE");
+    const limit = Number.isFinite(maxPages) ? Math.max(1, Math.min(MAX_STRUCTURED_PAGES, Math.floor(maxPages))) : MAX_STRUCTURED_PAGES;
+    const check = () => {
+      var _a;
+      if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+    };
+    const rawSpans = protectedSpans.filter((span) => Number.isFinite(span.top) && Number.isFinite(span.bottom) && span.bottom > span.top).map((span) => ({ top: Math.max(0, span.top), bottom: Math.min(sourceHeight, span.bottom) })).filter((span) => span.bottom > span.top).sort((a, b) => a.top - b.top || a.bottom - b.bottom);
+    const merged = [];
+    for (const span of rawSpans) {
+      const last = merged[merged.length - 1];
+      if (last && span.top <= last.bottom) last.bottom = Math.max(last.bottom, span.bottom);
+      else merged.push(__spreadValues({}, span));
+    }
+    const upperBoundTop = (candidate) => {
+      let lo = 0, hi = merged.length;
+      while (lo < hi) {
+        const mid = lo + hi >> 1;
+        if (merged[mid].top < candidate) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo - 1;
+    };
+    const cutsTextLine = (candidate) => {
+      if (!merged.length) return false;
+      const index = upperBoundTop(candidate);
+      if (index < 0) return false;
+      const interval = merged[index];
+      return candidate > interval.top + 0.5 && candidate < interval.bottom - 0.5;
+    };
+    const lowerBoundSorted = (values, target) => {
+      let lo = 0, hi = values.length;
+      while (lo < hi) {
+        const mid = lo + hi >> 1;
+        if (values[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const lineBottoms = merged.map((span) => Math.ceil(span.bottom - 1e-6));
+    const sorted = Array.from(new Set([...boundaries, ...lineBottoms].filter((value) => Number.isFinite(value) && value > 0 && value < sourceHeight).map((value) => Math.round(value)))).sort((a, b) => a - b);
+    const slices = [];
+    let top = 0;
+    let linesCut = 0;
+    const countCutSpans = (cut) => rawSpans.reduce((count, span) => count + (span.top < cut - 0.01 && span.bottom > cut + 0.01 ? 1 : 0), 0);
+    while (top < sourceHeight - 1e-3 && slices.length < limit) {
+      check();
+      const remaining = sourceHeight - top;
+      const height = Math.min(idealHeight, remaining);
+      const minimum = Math.min(idealHeight * 0.72, remaining);
+      if (remaining <= idealHeight * (1 + FINAL_SLICE_OVERFLOW_RATIO)) {
+        slices.push({ top, height: remaining });
+        top = sourceHeight;
+        break;
+      }
+      const startIndex = lowerBoundSorted(sorted, Math.max(top + minimum, top + 1.001));
+      let best = null;
+      for (let index = startIndex; index < sorted.length; index++) {
+        if ((index - startIndex) % 64 === 0) check();
+        const candidate = sorted[index];
+        if (candidate > top + height) break;
+        if (sourceHeight - candidate < 8) continue;
+        if (cutsTextLine(candidate)) continue;
+        if (best === null || candidate > best) best = candidate;
+      }
+      let end = best != null ? best : top + height;
+      if (best === null && merged.length) {
+        const ideal = top + height;
+        const straddleIdx = upperBoundTop(ideal);
+        const straddle = straddleIdx >= 0 && merged[straddleIdx].bottom > ideal ? merged[straddleIdx] : null;
+        let fallback = null;
+        if (straddle) {
+          const safe = Math.floor(straddle.top);
+          if (safe > top + 1 && !cutsTextLine(safe)) fallback = safe;
+        }
+        if (fallback === null) {
+          const startSpan = Math.max(0, straddleIdx >= 0 ? straddleIdx : merged.length - 1);
+          for (let offset = 0; offset < 128; offset++) {
+            const candidates = [];
+            const back = startSpan - offset;
+            const fwd = startSpan + offset;
+            if (back >= 0) candidates.push(Math.floor(merged[back].top), Math.ceil(merged[back].bottom));
+            if (offset > 0 && fwd < merged.length) candidates.push(Math.floor(merged[fwd].top), Math.ceil(merged[fwd].bottom));
+            let chosen = null;
+            for (const candidate of candidates) {
+              if (candidate <= top + Math.max(1, minimum * 0.5) || candidate > ideal) continue;
+              if (cutsTextLine(candidate)) continue;
+              if (chosen === null || candidate > chosen) chosen = candidate;
+            }
+            if (chosen !== null) {
+              fallback = chosen;
+              break;
+            }
+          }
+        }
+        if (fallback !== null) end = fallback;
+      }
+      end = Math.min(sourceHeight, end, top + idealHeight);
+      if (end - top <= 1e-6) {
+        end = Math.min(sourceHeight, top + Math.min(idealHeight, Math.max(1, idealHeight)));
+        if (end - top <= 1e-6) break;
+      }
+      const leftover = sourceHeight - end;
+      if (leftover > 0 && leftover < idealHeight * 0.22 && remaining >= idealHeight * 1.5) {
+        const midpoint = top + remaining / 2;
+        let balanced = null;
+        for (const candidate of sorted) {
+          if (candidate <= top + idealHeight * 0.5 || candidate >= sourceHeight - 8) continue;
+          if (cutsTextLine(candidate)) continue;
+          if (Math.abs(candidate - midpoint) > idealHeight * 0.12) continue;
+          if (balanced === null || Math.abs(candidate - midpoint) < Math.abs(balanced - midpoint)) balanced = candidate;
+        }
+        if (balanced !== null) end = balanced;
+      }
+      const cutSpans = countCutSpans(end);
+      if (cutSpans > 0) linesCut += cutSpans;
+      slices.push({ top, height: end - top });
+      top = end;
+    }
+    if (sourceHeight - top <= 0.01) top = sourceHeight;
+    return { slices, truncated: top < sourceHeight - 0.5, linesCut };
+  }
   function rounded2(value) {
     return Math.round(value * 1e3) / 1e3;
+  }
+  function clampStructuredRect(rect, clip) {
+    const left = Math.max(rect.x, clip.x);
+    const top = Math.max(rect.y, clip.y);
+    const right = Math.min(rect.x + rect.width, clip.right);
+    const bottom = Math.min(rect.y + rect.height, clip.bottom);
+    if (right - left < 0.5 || bottom - top < 0.5) return null;
+    const width = rounded2(right - left);
+    const height = rounded2(bottom - top);
+    const radius = Math.min(rect.radius || 0, Math.min(width, height) / 2);
+    return __spreadProps(__spreadValues({}, rect), { x: rounded2(left), y: rounded2(top), width, height, radius });
   }
   function checkpoint2(options) {
     var _a;
@@ -1310,65 +2869,186 @@
     let total = 0;
     let characters = 0;
     let jsonBytes = 0;
+    let budgetExhausted = false;
+    if (!slices.length) return { pages, truncated: elements.length > 0 };
+    const firstSliceAfterBottom = (bottomExclusive) => {
+      let lo = 0, hi = slices.length;
+      while (lo < hi) {
+        const mid = lo + hi >> 1;
+        if (slices[mid].top + slices[mid].height <= bottomExclusive) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const sliceForCenter = (center) => {
+      const index = firstSliceAfterBottom(center);
+      return index;
+    };
     for (const element of elements) {
+      if (budgetExhausted) break;
       if (![element.x, element.y, element.width, element.height].every(Number.isFinite) || element.width <= 0 || element.height <= 0) {
         truncated = true;
         continue;
       }
-      for (let index = 0; index < slices.length; index++) {
-        const slice = slices[index];
-        const isText = element.type === "text";
-        const center = element.y + element.height / 2;
-        if (isText ? !(center >= slice.top && center < slice.top + slice.height) : !intersects(element, slice)) continue;
-        if (pages[index].length >= MAX_STRUCTURED_ELEMENTS_PER_PAGE || total >= MAX_STRUCTURED_ELEMENTS || characters >= MAX_STRUCTURED_TEXT_CHARS) {
+      const rawLeft = element.x;
+      const rawRight = element.x + element.width;
+      if (rawRight <= 0.01 || rawLeft >= sourceWidth - 0.01) continue;
+      let baseX;
+      let baseWidth;
+      if (element.type === "image") {
+        baseX = rounded2(rawLeft);
+        baseWidth = rounded2(element.width);
+      } else {
+        const left = Math.max(0, rawLeft);
+        const right = Math.min(sourceWidth, rawRight);
+        if (right - left < 0.01) continue;
+        baseX = rounded2(left);
+        baseWidth = rounded2(right - left);
+        if (baseWidth <= 0 || baseX >= sourceWidth) continue;
+      }
+      const isText = element.type === "text";
+      let textValue = "";
+      if (isText) {
+        textValue = truncateUtf162(element.type === "text" ? element.text : "", MAX_STRUCTURED_TEXT_LINE_CHARS);
+        if (element.type === "text" && element.text.length > MAX_STRUCTURED_TEXT_LINE_CHARS) truncated = true;
+        if (!textValue.trim()) {
           truncated = true;
+          continue;
+        }
+      }
+      let indices = [];
+      if (isText) {
+        const center = element.y + element.height / 2;
+        const index = sliceForCenter(center);
+        const slice = slices[index];
+        if (slice && center >= slice.top && center < slice.top + slice.height) indices = [index];
+      } else {
+        const startIndex = firstSliceAfterBottom(element.y);
+        for (let index = startIndex; index < slices.length; index++) {
+          const slice = slices[index];
+          if (!intersects(element, slice)) continue;
+          indices.push(index);
+        }
+      }
+      if (!indices.length) continue;
+      const template = isText ? __spreadProps(__spreadValues({}, element), { text: textValue, x: baseX, width: baseWidth, y: 0 }) : __spreadProps(__spreadValues({}, element), { x: baseX, width: baseWidth, y: 0 });
+      const templateBytes = encoder.encode(JSON.stringify(template)).length + 1;
+      for (const index of indices) {
+        if (budgetExhausted) break;
+        const slice = slices[index];
+        if (element.type === "image" && indices.length > 1) {
+          const effTop = element.clipTop !== void 0 ? Math.max(element.y, element.clipTop) : element.y;
+          const effBottom = element.clipBottom !== void 0 ? Math.min(element.y + element.height, element.clipBottom) : element.y + element.height;
+          const effHeight = effBottom - effTop;
+          const visibleH = Math.min(effBottom, slice.top + slice.height) - Math.max(effTop, slice.top);
+          if (visibleH <= 0 || visibleH < Math.max(2, Math.min(16, effHeight * 0.08))) continue;
+        }
+        if (pages[index].length >= MAX_STRUCTURED_ELEMENTS_PER_PAGE) {
+          truncated = true;
+          continue;
+        }
+        if (total >= MAX_STRUCTURED_ELEMENTS || characters >= MAX_STRUCTURED_TEXT_CHARS) {
+          truncated = true;
+          budgetExhausted = true;
           break;
         }
-        let placed = __spreadProps(__spreadValues({}, element), { y: rounded2(element.y - slice.top) });
-        if (placed.type === "text") {
-          const left = Math.max(0, placed.x);
-          const right = Math.min(sourceWidth, placed.x + placed.width);
-          const top = Math.max(0, placed.y);
-          const bottom = Math.min(slice.height, placed.y + placed.height);
-          if (right - left <= 0 || bottom - top <= 0) {
-            truncated = true;
-            continue;
-          }
-          placed = __spreadProps(__spreadValues({}, placed), { x: rounded2(left), y: rounded2(top), width: rounded2(right - left), height: rounded2(bottom - top) });
-          if (characters + placed.text.length > MAX_STRUCTURED_TEXT_CHARS) {
-            truncated = true;
-            break;
-          }
+        const placed = __spreadProps(__spreadValues({}, template), { y: rounded2(element.y - slice.top) });
+        if (placed.type === "image" && placed.maskTop !== void 0) {
+          placed.maskTop = rounded2(placed.maskTop - slice.top);
+          placed.maskBottom = rounded2(placed.maskBottom - slice.top);
+          placed.fadeStart = rounded2(placed.fadeStart - slice.top);
+          placed.fadeEnd = rounded2(placed.fadeEnd - slice.top);
+          const clipTop = Math.max(0, placed.y, placed.maskTop);
+          const clipBottom = Math.min(slice.height, placed.y + placed.height, placed.maskBottom);
+          if (clipBottom - clipTop < 0.5) continue;
         }
-        const bytes = encoder.encode(JSON.stringify(placed)).length + 1;
-        if (jsonBytes + bytes > MAX_STRUCTURED_JSON_BYTES) {
+        if (placed.type === "image" && placed.clipTop !== void 0) {
+          const clipTop = rounded2(placed.clipTop - slice.top);
+          const clipBottom = rounded2(placed.clipBottom - slice.top);
+          placed.clipTop = clipTop;
+          placed.clipBottom = clipBottom;
+          const top = Math.max(0, placed.y, clipTop);
+          const bottom = Math.min(slice.height, placed.y + placed.height, clipBottom);
+          const clipLeft = Math.max(0, placed.x, placed.clipLeft);
+          const clipRight = Math.min(sourceWidth, placed.x + placed.width, placed.clipRight);
+          if (bottom - top < 0.5 || clipRight - clipLeft < 0.5) continue;
+        }
+        const textLen = placed.type === "text" ? placed.text.length : 0;
+        const bytes = templateBytes - 1 + String(placed.y).length;
+        if (placed.type === "text" && characters + textLen > MAX_STRUCTURED_TEXT_CHARS || jsonBytes + bytes > MAX_STRUCTURED_JSON_BYTES) {
           truncated = true;
+          budgetExhausted = true;
           break;
         }
         pages[index].push(placed);
         total++;
         jsonBytes += bytes;
-        if (placed.type === "text") characters += placed.text.length;
+        characters += textLen;
       }
     }
     return { pages, truncated };
   }
-  function layoutStructuredLinks(captured, capturedDestinations, slices, sourceWidth) {
+  function layoutStructuredLinks(captured, capturedDestinations, slices, sourceWidth, options) {
     const links = slices.map(() => []);
     const destinations = slices.map(() => []);
+    const check = () => {
+      var _a;
+      if ((_a = options == null ? void 0 : options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+    };
+    const mergeOverlapping = (items) => {
+      const result = [];
+      for (const item of items) {
+        let cur = __spreadValues({}, item);
+        let merged = true;
+        while (merged) {
+          merged = false;
+          for (let i = result.length - 1; i >= 0; i--) {
+            const kept = result[i];
+            const iw = Math.min(kept.x + kept.width, cur.x + cur.width) - Math.max(kept.x, cur.x);
+            const ih = Math.min(kept.y + kept.height, cur.y + cur.height) - Math.max(kept.y, cur.y);
+            const curArea = cur.width * cur.height;
+            const keptArea = kept.width * kept.height;
+            const curCenter = cur.x + cur.width / 2;
+            const keptCenter = kept.x + kept.width / 2;
+            const centerInside = curCenter >= kept.x && curCenter <= kept.x + kept.width || keptCenter >= cur.x && keptCenter <= cur.x + cur.width;
+            const nearDuplicate = iw > 0.5 && ih > 0.5 && (iw * ih >= 0.8 * Math.min(keptArea, curArea) || ih >= 0.75 * Math.min(kept.height, cur.height) && centerInside);
+            if (nearDuplicate) {
+              const left = Math.min(kept.x, cur.x);
+              const top = Math.min(kept.y, cur.y);
+              const right = Math.max(kept.x + kept.width, cur.x + cur.width);
+              const bottom = Math.max(kept.y + kept.height, cur.y + cur.height);
+              cur = { x: rounded2(left), y: rounded2(top), width: rounded2(right - left), height: rounded2(bottom - top) };
+              result.splice(i, 1);
+              merged = true;
+            }
+          }
+        }
+        result.push(cur);
+      }
+      return result;
+    };
+    if (!slices.length) return { links, destinations, truncated: captured.length > 0 || capturedDestinations.length > 0 };
     let truncated = false;
     let linkCount = 0;
     let fragmentCount = 0;
-    for (const link of captured) {
+    const seenKeys = slices.map(() => /* @__PURE__ */ new Set());
+    for (let li = 0; li < captured.length; li++) {
+      if ((li & 63) === 0) check();
+      const link = captured[li];
+      if (linkCount >= MAX_STRUCTURED_LINKS) {
+        truncated = true;
+        break;
+      }
       const fragments = slices.map(() => []);
       for (const fragment of link.fragments) {
+        if (![fragment.x, fragment.y, fragment.width, fragment.height].every(Number.isFinite) || fragment.width <= 0 || fragment.height <= 0) continue;
         for (let index = 0; index < slices.length; index++) {
           const slice = slices[index];
           const left = Math.max(0, fragment.x);
           const right = Math.min(sourceWidth, fragment.x + fragment.width);
           const top = Math.max(slice.top, fragment.y);
           const bottom = Math.min(slice.top + slice.height, fragment.y + fragment.height);
-          if (right - left <= 0 || bottom - top <= 0) continue;
+          if (right - left < 1 || bottom - top < 1) continue;
           if (fragments[index].length >= MAX_LINK_FRAGMENTS_PER_LINK || fragmentCount >= MAX_STRUCTURED_FRAGMENTS) {
             truncated = true;
             continue;
@@ -1382,28 +3062,97 @@
           fragmentCount++;
         }
       }
-      fragments.forEach((items, index) => {
+      fragments.forEach((rawItems, index) => {
+        if (!rawItems.length) return;
+        const merged = mergeOverlapping(rawItems);
+        if (merged.length > MAX_LINK_FRAGMENTS_PER_LINK) truncated = true;
+        const items = merged.slice(0, MAX_LINK_FRAGMENTS_PER_LINK);
         if (!items.length) return;
-        if (linkCount >= MAX_STRUCTURED_LINKS) {
+        if (linkCount >= MAX_STRUCTURED_LINKS || links[index].length >= MAX_STRUCTURED_LINKS_PER_PAGE) {
           truncated = true;
           return;
         }
+        const key = `${JSON.stringify(link.action)}
+${JSON.stringify(items)}`;
+        if (seenKeys[index].has(key)) return;
+        seenKeys[index].add(key);
         links[index].push({ fragments: items, action: link.action, description: link.description });
         linkCount++;
       });
     }
-    for (const destination of capturedDestinations) {
-      if (destinations.flat().length >= MAX_STRUCTURED_DESTINATIONS) {
+    let placedDestinations = 0;
+    const seenDestinationIds = /* @__PURE__ */ new Set();
+    for (let di = 0; di < capturedDestinations.length; di++) {
+      if ((di & 63) === 0) check();
+      const destination = capturedDestinations[di];
+      if (placedDestinations >= MAX_STRUCTURED_DESTINATIONS) {
         truncated = true;
         break;
       }
+      if (!destination || typeof destination.id !== "string" || !Number.isFinite(destination.y)) {
+        truncated = true;
+        continue;
+      }
+      if (seenDestinationIds.has(destination.id)) continue;
       let index = slices.findIndex((slice) => destination.y >= slice.top && destination.y < slice.top + slice.height);
       if (index < 0) index = destination.y < 0 ? 0 : slices.length - 1;
-      if (index < 0) continue;
+      if (destinations[index].length >= MAX_STRUCTURED_DESTINATIONS_PER_PAGE) {
+        truncated = true;
+        continue;
+      }
+      seenDestinationIds.add(destination.id);
       const y = Math.max(0, Math.min(slices[index].height, destination.y - slices[index].top));
       destinations[index].push({ id: destination.id, y: rounded2(y) });
+      placedDestinations++;
+    }
+    const keptDestinationIds = new Set(destinations.flat().map((destination) => destination.id));
+    for (let index = 0; index < links.length; index++) {
+      const before = links[index].length;
+      links[index] = links[index].filter((link) => link.action.type !== "goto" || keptDestinationIds.has(link.action.destination));
+      if (links[index].length !== before) truncated = true;
     }
     return { links, destinations, truncated };
+  }
+  var URI_ALLOWED_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#@!$&'()*+,;=[]";
+  function toNativeUri(url) {
+    if (!["http:", "https:"].includes(url.protocol) || !url.host || url.username || url.password) return null;
+    let href = url.href;
+    try {
+      let out = "";
+      for (let i = 0; i < href.length; i++) {
+        const code = href.charCodeAt(i);
+        const ch = href[i];
+        if (ch === "%") {
+          if (/^[0-9A-Fa-f]{2}$/.test(href.slice(i + 1, i + 3))) {
+            out += href.slice(i, i + 3);
+            i += 2;
+          } else out += "%25";
+          continue;
+        }
+        if (code < 128 && URI_ALLOWED_CHARS.includes(ch)) {
+          out += ch;
+          continue;
+        }
+        const cp = href.codePointAt(i);
+        if (cp > 65535) i++;
+        if (cp >= 55296 && cp <= 57343) return null;
+        out += encodeURIComponent(String.fromCodePoint(cp));
+      }
+      href = out;
+    } catch (e) {
+      return null;
+    }
+    if (!href || href.length > MAX_LINK_URI_CHARS || /[\u0000-\u0020\u007f]/.test(href)) return null;
+    return href;
+  }
+  function cleanLinkDescription(raw) {
+    const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
+    let out = "";
+    for (const ch of cleaned) {
+      if (out.length + ch.length > 500) break;
+      out += ch;
+    }
+    return out;
   }
   function withoutHash(url) {
     const copy = new URL(url.href);
@@ -1411,7 +3160,7 @@
     return copy.href;
   }
   function collectStructuredLinks(document2, view, sourceWidth, sourceHeight, options = {}) {
-    var _a, _b;
+    var _a, _b, _c;
     const links = [];
     const destinations = [];
     const destinationTargets = /* @__PURE__ */ new Map();
@@ -1423,13 +3172,22 @@
     for (const item of anchors) {
       checkpoint2(options);
       const anchor = item;
-      if (!visibleTextParent(anchor, view) || anchor.matches(OWN_UI2) || anchor.closest(OWN_UI2)) continue;
+      if ((_b = options.omitElements) == null ? void 0 : _b.has(anchor)) {
+        skipped++;
+        continue;
+      }
+      if (!visibleTextParent(anchor, view)) continue;
+      const anchorStyle = view.getComputedStyle(anchor);
+      if (anchorStyle.pointerEvents === "none" || anchor.getAttribute("aria-disabled") === "true") {
+        skipped++;
+        continue;
+      }
       if (links.length >= MAX_STRUCTURED_LINKS || fragments >= MAX_STRUCTURED_FRAGMENTS) {
         truncated = true;
         break;
       }
       try {
-        const raw = ((_b = anchor.getAttribute("href")) == null ? void 0 : _b.trim()) || "";
+        const raw = ((_c = anchor.getAttribute("href")) == null ? void 0 : _c.trim()) || "";
         if (!raw || Array.from(raw).some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127)) {
           skipped++;
           continue;
@@ -1470,30 +3228,70 @@
           }
           action = { type: "goto", destination };
         } else {
-          if (!["http:", "https:"].includes(url.protocol) || url.href.length > MAX_LINK_URI_CHARS) {
+          const uri = toNativeUri(url);
+          if (!uri) {
             skipped++;
             continue;
           }
-          action = { type: "uri", uri: url.href };
+          action = { type: "uri", uri };
         }
         const clientRects = typeof anchor.getClientRects === "function" ? Array.from(anchor.getClientRects()) : [];
         const rectangles = clientRects.length ? clientRects : [anchor.getBoundingClientRect()];
         const lineFragments = [];
+        const addFragment = (fragment) => {
+          for (const kept of lineFragments) {
+            const contained = fragment.x >= kept.x - 0.5 && fragment.y >= kept.y - 0.5 && fragment.x + fragment.width <= kept.x + kept.width + 0.5 && fragment.y + fragment.height <= kept.y + kept.height + 0.5;
+            if (contained) return;
+          }
+          for (let i = lineFragments.length - 1; i >= 0; i--) {
+            const kept = lineFragments[i];
+            const keptInside = kept.x >= fragment.x - 0.5 && kept.y >= fragment.y - 0.5 && kept.x + kept.width <= fragment.x + fragment.width + 0.5 && kept.y + kept.height <= fragment.y + fragment.height + 0.5;
+            if (keptInside) lineFragments.splice(i, 1);
+          }
+          lineFragments.push(fragment);
+          fragments++;
+        };
         for (const rectangle of rectangles) {
-          const x = rectangle.left + view.scrollX;
-          const y = rectangle.top + view.scrollY;
-          if (![x, y, rectangle.width, rectangle.height].every(Number.isFinite) || rectangle.width <= 0 || rectangle.height <= 0 || x >= sourceWidth || x + rectangle.width <= 0 || y >= sourceHeight || y + rectangle.height <= 0) continue;
+          if (![rectangle.left, rectangle.top, rectangle.width, rectangle.height].every(Number.isFinite) || rectangle.width <= 0 || rectangle.height <= 0) continue;
+          let left = rectangle.left + view.scrollX;
+          let top = rectangle.top + view.scrollY;
+          let right = left + rectangle.width;
+          let bottom = top + rectangle.height;
+          let ancestor = anchor.parentElement;
+          while (ancestor) {
+            const style = view.getComputedStyle(ancestor);
+            const ox = style.overflowX || style.overflow || "";
+            const oy = style.overflowY || style.overflow || "";
+            const bounds = ancestor.getBoundingClientRect();
+            if (bounds.width > 0 && bounds.height > 0) {
+              const padLeft = bounds.left + (ancestor.clientLeft || 0);
+              const padTop = bounds.top + (ancestor.clientTop || 0);
+              const clientW = ancestor.clientWidth > 0 ? ancestor.clientWidth : bounds.width;
+              const clientH = ancestor.clientHeight > 0 ? ancestor.clientHeight : bounds.height;
+              if (ox && ox !== "visible") {
+                left = Math.max(left, padLeft + view.scrollX);
+                right = Math.min(right, padLeft + clientW + view.scrollX);
+              }
+              if (oy && oy !== "visible") {
+                top = Math.max(top, padTop + view.scrollY);
+                bottom = Math.min(bottom, padTop + clientH + view.scrollY);
+              }
+            }
+            if (ancestor === document2.body) break;
+            ancestor = ancestor.parentElement;
+          }
+          left = Math.max(0, left);
+          top = Math.max(0, top);
+          right = Math.min(sourceWidth, right);
+          bottom = Math.min(sourceHeight, bottom);
+          const width = right - left;
+          const height = bottom - top;
+          if (width < 2 || height < 4) continue;
           if (lineFragments.length >= MAX_LINK_FRAGMENTS_PER_LINK || fragments >= MAX_STRUCTURED_FRAGMENTS) {
             truncated = true;
             break;
           }
-          lineFragments.push({
-            x: rounded2(x),
-            y: rounded2(y),
-            width: rounded2(rectangle.width),
-            height: rounded2(rectangle.height)
-          });
-          fragments++;
+          addFragment({ x: rounded2(left), y: rounded2(top), width: rounded2(width), height: rounded2(height) });
         }
         if (!lineFragments.length) {
           skipped++;
@@ -1502,13 +3300,56 @@
         links.push({
           fragments: lineFragments,
           action,
-          description: (anchor.getAttribute("aria-label") || anchor.textContent || "").trim().slice(0, 500)
+          description: cleanLinkDescription(anchor.getAttribute("aria-label") || anchor.textContent || "")
         });
       } catch (e) {
         skipped++;
       }
     }
     return { links, destinations, skipped, truncated };
+  }
+  var sharedColorContext;
+  var modernColorCache = /* @__PURE__ */ new Map();
+  function modernCssColorFallback(input) {
+    var _a;
+    if (modernColorCache.has(input)) return (_a = modernColorCache.get(input)) != null ? _a : null;
+    let result = null;
+    try {
+      const doc = globalThis.document;
+      if (doc) {
+        if (sharedColorContext === void 0) {
+          const canvas = doc.createElement("canvas");
+          canvas.width = 1;
+          canvas.height = 1;
+          sharedColorContext = canvas.getContext("2d", { willReadFrequently: true });
+        }
+        const ctx = sharedColorContext;
+        if (ctx) {
+          ctx.fillStyle = "#000000";
+          ctx.fillStyle = input;
+          ctx.fillStyle = "#010203";
+          ctx.fillStyle = input;
+          if (ctx.fillStyle === "#010203" && input.replace(/\s+/g, "").toLowerCase() !== "#010203") {
+            modernColorCache.set(input, null);
+            return null;
+          }
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillRect(0, 0, 1, 1);
+          const pixels = ctx.getImageData(0, 0, 1, 1).data;
+          const alpha = pixels[3];
+          if (alpha !== 0) {
+            const hex = (n) => n.toString(16).padStart(2, "0");
+            const rgb = `${hex(pixels[0])}${hex(pixels[1])}${hex(pixels[2])}`;
+            result = (alpha === 255 ? `#${rgb}` : `#${hex(alpha)}${rgb}`).toUpperCase();
+          }
+        }
+      }
+    } catch (e) {
+      result = null;
+    }
+    if (modernColorCache.size >= 2048) modernColorCache.clear();
+    modernColorCache.set(input, result);
+    return result;
   }
   function androidColor(value) {
     const input = value.trim().toLowerCase();
@@ -1521,13 +3362,13 @@
     const hex = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(input);
     if (hex) return hex[2] ? `#${hex[2]}${hex[1]}`.toUpperCase() : `#${hex[1]}`.toUpperCase();
     const rgb = /^rgba?\(\s*([^)]*)\)$/.exec(input);
-    if (!rgb) return null;
+    if (!rgb) return modernCssColorFallback(value.trim());
     const parts = rgb[1].split(/[\s,\/]+/).filter(Boolean);
     if (parts.length < 3) return null;
     const channel = (part) => {
       const number = Number.parseFloat(part);
       if (!Number.isFinite(number)) return null;
-      return Math.round(Math.max(0, Math.min(255, part.endsWith("%") ? number * 2.55 : number)));
+      return Math.round(Math.max(0, Math.min(255, part.endsWith("%") ? number * 255 / 100 : number)));
     };
     const channels = parts.slice(0, 3).map(channel);
     if (channels.some((channel2) => channel2 === null)) return null;
@@ -1541,6 +3382,111 @@
     const hexChannel = (number) => number.toString(16).padStart(2, "0");
     const color = channels.map(hexChannel).join("");
     return alpha === 255 ? `#${color}`.toUpperCase() : `#${hexChannel(alpha)}${color}`.toUpperCase();
+  }
+  function splitTopLevelCss(value, separator) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === separator && depth === 0) {
+        parts.push(value.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    parts.push(value.slice(start).trim());
+    return parts.filter(Boolean);
+  }
+  function normalTail(z) {
+    const x = Math.abs(z) / Math.SQRT2;
+    const t = 1 / (1 + 0.3275911 * x);
+    const erf = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+    const cdf = 0.5 * (1 + erf);
+    return z >= 0 ? 1 - cdf : cdf;
+  }
+  var SHADOW_RGB = (colorText) => {
+    const rgbMatch = /^rgba?\(\s*([^)]*)\)$/i.exec(colorText.trim());
+    if (rgbMatch) {
+      const parts = rgbMatch[1].split(/[\s,\/]+/).filter(Boolean);
+      if (parts.length < 3) return null;
+      const channels = parts.slice(0, 3).map((part) => Math.max(0, Math.min(255, Math.round(Number.parseFloat(part)))));
+      return channels.every(Number.isFinite) ? channels : null;
+    }
+    const hex = androidColor(colorText);
+    if (hex && /^#[0-9a-f]{6}$/i.test(hex)) {
+      return [Number.parseInt(hex.slice(1, 3), 16), Number.parseInt(hex.slice(3, 5), 16), Number.parseInt(hex.slice(5, 7), 16)];
+    }
+    if (hex && /^#[0-9a-f]{8}$/i.test(hex)) {
+      return [Number.parseInt(hex.slice(3, 5), 16), Number.parseInt(hex.slice(5, 7), 16), Number.parseInt(hex.slice(7, 9), 16)];
+    }
+    return null;
+  };
+  function boxShadowRects(style, rect, radius, view) {
+    const raw = (style.boxShadow || "").trim();
+    if (!raw || raw === "none") return [];
+    const output = [];
+    let count = 0;
+    for (const shadow of splitTopLevelCss(raw, ",")) {
+      if (count >= 4) break;
+      if (/\binset\b/i.test(shadow)) continue;
+      const colorMatch = /(rgba?\([^)]*\)|#[0-9a-f]{3,8})/i.exec(shadow);
+      if (!colorMatch) continue;
+      const colorText = colorMatch[1];
+      const alpha = colorAlpha(colorText);
+      if (!alpha || alpha <= 0) continue;
+      const rgb = SHADOW_RGB(colorText);
+      if (!rgb) continue;
+      const numbers = (shadow.replace(colorText, " ").match(/-?(?:\d+\.?\d*|\.\d+)(?:px)?/g) || []).map((value) => Number.parseFloat(value)).filter(Number.isFinite);
+      if (numbers.length < 2) continue;
+      const offsetX = numbers[0] || 0;
+      const offsetY = numbers[1] || 0;
+      const blur = Math.max(0, Math.min(40, numbers[2] || 0));
+      const spread = Math.max(-20, Math.min(24, numbers[3] || 0));
+      if (Math.abs(offsetX) > 240 || Math.abs(offsetY) > 240) continue;
+      count++;
+      const baseX = rect.left + view.scrollX + offsetX;
+      const baseY = rect.top + view.scrollY + offsetY;
+      const sharp = blur < 0.5;
+      if (sharp) {
+        const fill = androidColor(`rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`);
+        if (!fill) continue;
+        output.push({
+          type: "rect",
+          x: rounded2(baseX - spread),
+          y: rounded2(baseY - spread),
+          width: rounded2(rect.width + 2 * spread),
+          height: rounded2(rect.height + 2 * spread),
+          fill,
+          radius: Math.max(0, radius + spread)
+        });
+        continue;
+      }
+      const sigma = blur / 2;
+      const extent = Math.max(0, spread) + blur * 0.9;
+      const bands = Math.max(2, Math.min(8, Math.ceil(extent / 3)));
+      const band = extent / bands;
+      for (let k = 0; k < bands; k++) {
+        const distance = (k + 0.5) * band;
+        const tail = normalTail((distance - spread) / sigma);
+        const alphaByte = Math.round(alpha * tail * 255);
+        if (alphaByte < 1) continue;
+        const stroke = androidColor(`rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alphaByte / 255})`);
+        if (!stroke) continue;
+        output.push({
+          type: "rect",
+          x: rounded2(baseX - distance),
+          y: rounded2(baseY - distance),
+          width: rounded2(rect.width + 2 * distance),
+          height: rounded2(rect.height + 2 * distance),
+          stroke,
+          strokeWidth: rounded2(band),
+          radius: Math.max(0, radius + distance)
+        });
+      }
+    }
+    return output;
   }
   function decoration(element, style, rect, view) {
     const x = rect.left + view.scrollX;
@@ -1581,20 +3527,222 @@
   function imageFit(style) {
     return style.objectFit === "cover" || style.objectFit === "contain" ? style.objectFit : "fill";
   }
+  function isInFixedTree(element, view) {
+    let current = element;
+    while (current) {
+      if (view.getComputedStyle(current).position === "fixed") return true;
+      if (current === element.ownerDocument.body) break;
+      current = current.parentElement;
+    }
+    return false;
+  }
+  function collectCardKeepSpans(document2, view, sourceWidth, sourceHeight, idealHeight, options = {}) {
+    var _a;
+    const spans = [];
+    const candidates = Array.from(document2.body.querySelectorAll("a[href], article, li")).slice(0, 4e3);
+    for (const el of candidates) {
+      checkpoint2(options);
+      if (((_a = options.omitElements) == null ? void 0 : _a.has(el)) || el.matches(OWN_UI2) || el.closest(OWN_UI2)) continue;
+      if (!visibleTextParent(el, view) || isInFixedTree(el, view)) continue;
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width >= sourceWidth * 0.18 && rect.height >= 44 && rect.height <= idealHeight * 0.85)) continue;
+      if (el.querySelector("article") || el.tagName === "LI" && el.querySelector("ul, ol")) continue;
+      if (el.querySelectorAll("img").length > 12) continue;
+      const imgs = Array.from(el.querySelectorAll("img, video")).slice(0, 16);
+      const hasThumbnail = imgs.some((img) => {
+        const ir = img.getBoundingClientRect();
+        return ir.width >= 32 && ir.height >= 32 && ir.width * ir.height >= 4096;
+      });
+      if (!hasThumbnail) continue;
+      if ((el.textContent || "").replace(/\s+/g, "").length < 2) continue;
+      const top = Math.max(0, Math.min(sourceHeight, rect.top + view.scrollY));
+      const bottom = Math.max(0, Math.min(sourceHeight, rect.bottom + view.scrollY));
+      if (bottom - top >= 44) spans.push({ top: rounded2(top), bottom: rounded2(bottom) });
+    }
+    return spans;
+  }
+  function findOverlappingFixedOverlays(document2, view, maxCandidates = 40) {
+    const found = [];
+    if (!document2.body) return found;
+    const vh = view.innerHeight || 768;
+    const vw = view.innerWidth || 1024;
+    const fixedRoots = [];
+    const all = Array.from(document2.body.querySelectorAll("*"));
+    for (let i = 0; i < all.length && fixedRoots.length < 400; i++) {
+      const el = all[i];
+      if (el.matches(OWN_UI2) || el.closest(OWN_UI2)) continue;
+      if (view.getComputedStyle(el).position !== "fixed") continue;
+      let parent = el.parentElement;
+      let nested = false;
+      while (parent && parent !== document2.body) {
+        if (view.getComputedStyle(parent).position === "fixed") {
+          nested = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (!nested) fixedRoots.push(el);
+    }
+    const overlapsFlowContent = (el, rect) => {
+      if (typeof document2.elementsFromPoint === "function") {
+        for (const fraction of [0.2, 0.5, 0.8]) {
+          const x = rect.left + rect.width * fraction;
+          const y = rect.top + rect.height / 2;
+          if (x < 0 || x > vw || y < 0 || y > vh) continue;
+          const stack = document2.elementsFromPoint(x, y);
+          for (const hit of stack) {
+            if (hit === el || el.contains(hit)) continue;
+            if (hit.closest && hit.closest(OWN_UI2)) continue;
+            if (isInFixedTree(hit, view)) continue;
+            return Boolean((hit.textContent || "").trim().length > 0 || hit.tagName === "IMG" || hit.tagName === "VIDEO" || hit.querySelector("img, video"));
+          }
+        }
+      }
+      const imgs = Array.from(document2.querySelectorAll("img")).slice(0, 400);
+      const area = Math.max(1, rect.width * rect.height);
+      for (const img of imgs) {
+        if (el.contains(img) || isInFixedTree(img, view)) continue;
+        const ir = img.getBoundingClientRect();
+        const iw = Math.min(rect.right, ir.right) - Math.max(rect.left, ir.left);
+        const ih = Math.min(rect.bottom, ir.bottom) - Math.max(rect.top, ir.top);
+        if (iw > 0 && ih > 0 && iw * ih >= 0.15 * area) return true;
+      }
+      return false;
+    };
+    for (const el of fixedRoots.slice(0, Math.max(0, maxCandidates))) {
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0 && rect.top >= vh * 0.4 && rect.top < vh)) continue;
+      if (el.matches("nav,header,footer,[role='navigation'],[role='search'],[role='toolbar'],form") || el.querySelector("nav,[role='navigation'],form,input,textarea,select")) continue;
+      const compactBar = rect.height <= Math.min(96, vh * 0.16) && rect.top >= vh * 0.5 && rect.width <= vw * 0.95;
+      const hasControls = el.matches("button,[role='button']") || Boolean(el.querySelector("button,[role='button']"));
+      const actionPanel = hasControls && rect.height <= vh * 0.6 && rect.width >= vw * 0.25 && rect.width <= vw;
+      if (!compactBar && !actionPanel) continue;
+      if (overlapsFlowContent(el, rect)) found.push(el);
+    }
+    return found;
+  }
+  function colorAlpha(color) {
+    const m = /^rgba?\(([^)]+)\)$/.exec(color.trim());
+    if (!m) {
+      if (/^transparent$/i.test(color.trim())) return 0;
+      return null;
+    }
+    const parts = m[1].split(/[\s,/]+/).filter(Boolean);
+    if (parts.length >= 4) {
+      const a = parts[3].endsWith("%") ? Number.parseFloat(parts[3]) / 100 : Number.parseFloat(parts[3]);
+      return Number.isFinite(a) ? Math.max(0, Math.min(1, a)) : null;
+    }
+    return 1;
+  }
+  function stopPosition(token2, boxHeight) {
+    if (!token2) return null;
+    const t = token2.trim();
+    let m = /^calc\(\s*100%\s*([+-])\s*([\d.]+)px\s*\)$/.exec(t);
+    if (m) return boxHeight + (m[1] === "-" ? -1 : 1) * Number.parseFloat(m[2]);
+    m = /^([\d.]+)%$/.exec(t);
+    if (m) return boxHeight * Number.parseFloat(m[1]) / 100;
+    m = /^([\d.]+)px$/.exec(t);
+    if (m) return Number.parseFloat(m[1]);
+    if (Math.abs(Number.parseFloat(t)) < 1e-9 && Number.parseFloat(t) === 0) return 0;
+    return null;
+  }
+  function verticalFadeMask(element, view) {
+    for (let node = element; node && node !== view.document.body; node = node.parentElement) {
+      const style = view.getComputedStyle(node);
+      const raw = style.maskImage && style.maskImage !== "none" ? style.maskImage : style.webkitMaskImage;
+      if (!raw || raw === "none") continue;
+      if (!raw.startsWith("linear-gradient(")) return null;
+      let parenDepth = 0, closeAt = -1;
+      for (let i = raw.indexOf("("); i < raw.length; i++) {
+        if (raw[i] === "(") parenDepth++;
+        else if (raw[i] === ")") {
+          parenDepth--;
+          if (parenDepth === 0) {
+            closeAt = i;
+            break;
+          }
+        }
+      }
+      if (closeAt < 0 || raw.slice(closeAt + 1).trim() !== "") return null;
+      const inner = raw.slice(raw.indexOf("(") + 1, closeAt);
+      const parts = [];
+      let depth = 0, start = 0;
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i];
+        if (ch === "(") depth++;
+        else if (ch === ")") depth--;
+        else if (ch === "," && depth === 0) {
+          parts.push(inner.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+      parts.push(inner.slice(start).trim());
+      let body = parts;
+      const first = parts[0];
+      if (/^to\s|^-?[\d.]+deg$/.test(first)) {
+        const horizontal = /to\s+(left|right)/.test(first) || /^-?(45|90|135|225|270|315)deg$/.test(first);
+        const upward = /to\s+top/.test(first) || /^-?180deg$/.test(first);
+        if (horizontal && !/to\s+(bottom|top)/.test(first)) return null;
+        if (upward) return null;
+        body = parts.slice(1);
+      }
+      const rect = node.getBoundingClientRect();
+      const boxHeight = rect.height;
+      if (!(boxHeight > 0)) continue;
+      const stops = [];
+      body.forEach((part, index) => {
+        const colorMatch = /^(rgba?\([^)]*\)|transparent)\s*(.*)$/i.exec(part);
+        if (!colorMatch) return;
+        const alpha = colorAlpha(colorMatch[1]);
+        if (alpha === null) return;
+        const rest = colorMatch[2].trim();
+        let pos = rest ? stopPosition(rest, boxHeight) : null;
+        if (pos === null && !rest) pos = index === 0 ? 0 : index === body.length - 1 ? boxHeight : null;
+        if (pos === null) return;
+        stops.push({ pos, alpha });
+      });
+      if (stops.length < 2) return null;
+      for (let i = 0; i < stops.length; i++) {
+        if (!Number.isFinite(stops[i].pos)) return null;
+      }
+      const ascending = stops.every((stop, i) => i === 0 || stop.pos >= stops[i - 1].pos);
+      const monotonic = stops.every((stop, i) => i === 0 || stop.alpha <= stops[i - 1].alpha + 1e-6);
+      if (!ascending || !monotonic || stops[0].alpha < 1 - 1e-6 || stops[stops.length - 1].alpha > 1e-6) return null;
+      let fadeStart = boxHeight, fadeEnd = boxHeight;
+      for (let i = 1; i < stops.length; i++) {
+        if (stops[i].alpha < 1 - 1e-6) {
+          fadeStart = stops[i - 1].pos;
+          break;
+        }
+      }
+      for (const stop of stops) {
+        if (stop.alpha <= 1e-6) {
+          fadeEnd = stop.pos;
+          break;
+        }
+      }
+      if (!(fadeEnd > fadeStart)) fadeEnd = boxHeight;
+      const top = rect.top + view.scrollY;
+      return { top: rounded2(top), bottom: rounded2(top + boxHeight), fadeStart: rounded2(top + fadeStart), fadeEnd: rounded2(top + fadeEnd) };
+    }
+    return null;
+  }
   async function captureStructuredDocument(document2, options = {}) {
-    var _a, _b;
+    const width = capturePageWidth(document2);
+    return withExpandedPage(document2, (expanded) => captureStructuredDocumentExpanded(document2, options, expanded, width));
+  }
+  async function captureStructuredDocumentExpanded(document2, options = {}, expanded = false, width = capturePageWidth(document2)) {
+    var _a, _b, _c;
     const view = document2.defaultView;
     if (!view || !document2.body) throw new Error("EMPTY_PAGE");
     checkpoint2(options);
-    const width = Math.ceil(Math.max(document2.documentElement.scrollWidth, document2.body.scrollWidth, view.innerWidth));
     const bodyRect = document2.body.getBoundingClientRect();
-    const height = Math.ceil(Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY));
+    const height = Math.ceil(expanded ? Math.max(document2.documentElement.scrollHeight, bodyRect.bottom + view.scrollY) : Math.max(document2.body.scrollHeight, bodyRect.bottom + view.scrollY));
     if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
-    const plan = planVisualSlices(width, height, boundariesOf(document2, width, options.contentRatio), options.maxPages || MAX_STRUCTURED_PAGES, options.contentRatio);
-    if (!plan.slices.length) throw new Error("EMPTY_PAGE");
+    const idealHeight = width * (options.contentRatio || 746 / 499);
+    const boundaryHints = boundariesOf(document2, width, options.contentRatio);
     const warnings = [];
-    if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u7ED3\u6784\u5316\u5143\u7D20\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
     const records = [];
     const images = [];
     const refsByUrl = /* @__PURE__ */ new Map();
@@ -1605,15 +3753,59 @@
     let truncatedText = false;
     let unsupported = 0;
     let fallbackOverflow = 0;
-    const record = (element) => {
-      records.push({ order: order++, element });
+    const paintKeys = /* @__PURE__ */ new WeakMap();
+    const paintKeyFor = (node) => {
+      const cached = paintKeys.get(node);
+      if (cached) return cached;
+      const parent = node.parentElement;
+      let key = [];
+      if (parent) {
+        let index = 0;
+        for (let sibling = node.previousSibling; sibling; sibling = sibling.previousSibling) index++;
+        let layer = 0;
+        let z = 0;
+        if (node.nodeType === 1) {
+          const style = view.getComputedStyle(node);
+          const opacity = Number.parseFloat(style.opacity);
+          const positioned = Boolean(style.position && style.position !== "static") || Number.isFinite(opacity) && opacity < 1 || Boolean(style.transform && style.transform !== "none" || style.filter && style.filter !== "none" || style.perspective && style.perspective !== "none") || style.isolation === "isolate" || Boolean(style.mixBlendMode && style.mixBlendMode !== "normal") || Boolean(style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain));
+          if (positioned) {
+            const parsed = Number.parseInt(style.zIndex, 10);
+            z = Number.isFinite(parsed) ? parsed : 0;
+            layer = z < 0 ? -1 : 1;
+          }
+        }
+        key = paintKeyFor(parent).concat(layer, z, index);
+      }
+      paintKeys.set(node, key);
+      return key;
+    };
+    const record = (element, source) => {
+      records.push({ order: order++, key: source ? paintKeyFor(source) : [], element });
     };
     const sourceUrl = ((_a = document2.location) == null ? void 0 : _a.href) || document2.baseURI || "";
     const htmlFill = androidColor(view.getComputedStyle(document2.documentElement).backgroundColor);
-    if (htmlFill) record({ type: "rect", x: 0, y: 0, width, height, fill: htmlFill, radius: 0 });
+    if (htmlFill) record({ type: "rect", x: 0, y: 0, width, height, fill: htmlFill, radius: 0 }, document2.documentElement);
+    const elementVisibleBox = (element) => {
+      const visible = visibleElementClipBox(document2, element);
+      if (!visible) return null;
+      const x = Math.max(0, visible.left + view.scrollX);
+      const y = Math.max(0, visible.top + view.scrollY);
+      const right = Math.min(width, visible.right + view.scrollX);
+      const bottom = Math.min(height, visible.bottom + view.scrollY);
+      if (right - x < 2.5 || bottom - y < 2.5) return null;
+      return { x, y, right, bottom };
+    };
+    const clipFieldsFor = (rect, visible) => {
+      const fx = rect.left + view.scrollX, fy = rect.top + view.scrollY;
+      const fr = fx + rect.width, fb = fy + rect.height;
+      if (Math.abs(visible.x - fx) <= 0.5 && Math.abs(visible.y - fy) <= 0.5 && Math.abs(visible.right - fr) <= 0.5 && Math.abs(visible.bottom - fb) <= 0.5) return {};
+      return { clipLeft: rounded2(visible.x), clipTop: rounded2(visible.y), clipRight: rounded2(visible.right), clipBottom: rounded2(visible.bottom) };
+    };
     const addImage = (element, url, role, style) => {
       const rect = element.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      const visible = elementVisibleBox(element);
+      if (!visible) return;
       let ref = refsByUrl.get(url);
       if (!ref) {
         ref = `img://structured-${images.length}`;
@@ -1621,7 +3813,8 @@
         const natural = element instanceof view.HTMLImageElement ? element.naturalWidth : rect.width;
         images.push({ ref, url, widthHint: Math.min(8192, Math.max(16, Math.round(natural || rect.width || 800))) });
       }
-      record({
+      const fade = role === "image" ? verticalFadeMask(element, view) : null;
+      record(__spreadValues(__spreadValues({
         type: "image",
         ref,
         x: rounded2(rect.left + view.scrollX),
@@ -1631,11 +3824,13 @@
         role,
         fit: imageFit(style),
         radius: Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0)
-      });
+      }, clipFieldsFor(rect, visible)), fade ? { maskTop: fade.top, maskBottom: fade.bottom, fadeStart: fade.fadeStart, fadeEnd: fade.fadeEnd } : {}), element);
     };
     const addFallback = (element, role, decorationOnly, complex) => {
       const rect = element.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      const visible = elementVisibleBox(element);
+      if (!visible) return;
       if (fallbackTasks.length >= MAX_LOCAL_FALLBACKS) {
         fallbackOverflow++;
         return;
@@ -1643,7 +3838,7 @@
       const style = view.getComputedStyle(element);
       const ref = `img://${role}-${fallbackTasks.length}`;
       fallbackTasks.push({ element, ref, decorationOnly, complex });
-      record({
+      record(__spreadValues({
         type: "image",
         ref,
         x: rounded2(rect.left + view.scrollX),
@@ -1653,8 +3848,227 @@
         role,
         fit: "fill",
         radius: Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0)
-      });
+      }, clipFieldsFor(rect, visible)), element);
     };
+    const measureCanvas = document2.createElement("canvas");
+    const measureContext = typeof measureCanvas.getContext === "function" ? measureCanvas.getContext("2d") : null;
+    const estimateControlTextWidth = (text, fontSize, fontFamily, bold, italic) => {
+      if (measureContext) {
+        try {
+          measureContext.font = `${italic ? "italic " : ""}${bold ? "700 " : "400 "}${fontSize}px ${fontFamily || "sans-serif"}`;
+          const measured = measureContext.measureText(text).width;
+          if (Number.isFinite(measured) && measured > 0) return measured;
+        } catch (e) {
+        }
+      }
+      let units = 0;
+      for (const character of text) units += (character.codePointAt(0) || 0) > 11903 ? 1 : 0.56;
+      return units * fontSize;
+    };
+    let pseudoIcons = 0;
+    let pseudoIconFailures = 0;
+    const elementZoom = (element) => {
+      let zoom = 1;
+      for (let node = element; node; node = node.parentElement) {
+        const raw = view.getComputedStyle(node).zoom;
+        const value = raw ? Number.parseFloat(raw) : 1;
+        if (Number.isFinite(value) && value > 0 && value < 1) zoom *= value;
+      }
+      return zoom;
+    };
+    const drawPseudoIcons = (element, rect, visible) => {
+      if (pseudoIcons >= 64) return;
+      const tag = element.tagName.toUpperCase();
+      if (["IMG", "VIDEO", "SVG", "CANVAS", "IFRAME", "OBJECT", "EMBED"].includes(tag)) return;
+      for (const pseudo of ["::before", "::after"]) {
+        if (pseudoIcons >= 64) return;
+        const ps = view.getComputedStyle(element, pseudo);
+        if (!ps) continue;
+        const content = (ps.content || "").trim();
+        const quoted = /^"(.*)"$/.exec(content) || /^'(.*)'$/.exec(content);
+        if (!quoted) continue;
+        const glyphs = Array.from(quoted[1]);
+        if (glyphs.length !== 1) continue;
+        const cp = glyphs[0].codePointAt(0) || 0;
+        const isPrivateUse = cp >= 57344 && cp <= 63743 || cp >= 983040 && cp <= 1114111;
+        if (!isPrivateUse) continue;
+        if (ps.visibility === "hidden" || ps.display === "none") continue;
+        if (ps.color && colorAlpha(ps.color) === 0) continue;
+        const width2 = rect.width;
+        const height2 = rect.height;
+        if (!(width2 >= 2 && height2 >= 2)) continue;
+        const canvas = document2.createElement("canvas");
+        const scale = 2;
+        canvas.width = Math.max(1, Math.ceil(width2 * scale));
+        canvas.height = Math.max(1, Math.ceil(height2 * scale));
+        const context = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+        if (!context || typeof context.fillText !== "function") continue;
+        const rawSize = Number.parseFloat(ps.fontSize) || Math.min(width2, height2);
+        const fontPx = Math.round(Math.max(1, Math.min(rawSize * elementZoom(element), Math.max(width2, height2) * 1.25)) * 100) / 100;
+        const families = ps.fontFamily || "sans-serif";
+        const fontSpec = `${ps.fontStyle || "normal"} ${ps.fontWeight || "400"} ${fontPx}px ${families}`;
+        const fonts = document2.fonts;
+        if (fonts && typeof fonts.check === "function") {
+          let loaded = true;
+          try {
+            loaded = fonts.check(`${fontPx}px ${families}`, glyphs[0]);
+          } catch (e) {
+            loaded = true;
+          }
+          if (!loaded) {
+            pseudoIconFailures++;
+            continue;
+          }
+        }
+        try {
+          if (typeof context.scale === "function") context.scale(scale, scale);
+          if (typeof context.clearRect === "function") context.clearRect(0, 0, width2, height2);
+          context.font = fontSpec;
+          context.fillStyle = ps.color || "#000000";
+          context.textAlign = "center";
+          context.textBaseline = "middle";
+          context.fillText(glyphs[0], width2 / 2, height2 / 2 + fontPx * 0.02);
+        } catch (e) {
+          pseudoIconFailures++;
+          continue;
+        }
+        let dataUrl = "";
+        try {
+          dataUrl = typeof canvas.toDataURL === "function" ? canvas.toDataURL("image/png") : "";
+        } catch (e) {
+          dataUrl = "";
+        }
+        if (!dataUrl.startsWith("data:image/png;base64,")) {
+          pseudoIconFailures++;
+          continue;
+        }
+        const ref = `img://pseudo-icon-${pseudoIcons++}`;
+        resources[ref] = { mime: "image/png", data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
+        record(__spreadValues({
+          type: "image",
+          ref,
+          x: rounded2(rect.left + view.scrollX),
+          y: rounded2(rect.top + view.scrollY),
+          width: rounded2(width2),
+          height: rounded2(height2),
+          role: "icon",
+          fit: "fill",
+          radius: Math.max(0, Number.parseFloat(ps.borderTopLeftRadius) || 0)
+        }, clipFieldsFor(rect, visible)), element);
+      }
+    };
+    const addControlText = (element, tag, style, rect, textVisible) => {
+      var _a2;
+      if (!textVisible || rect.width < 2 || rect.height < 2) return;
+      let raw = "";
+      let placeholder3 = false;
+      if (tag === "INPUT") {
+        const input = element;
+        const type = (input.type || "text").toLowerCase();
+        if (!["text", "search", "email", "url", "tel", "number", "button", "submit", "reset"].includes(type)) return;
+        raw = input.value || "";
+        if (!raw && input.placeholder && !["button", "submit", "reset"].includes(type)) {
+          raw = input.placeholder;
+          placeholder3 = true;
+        }
+      } else if (tag === "TEXTAREA") {
+        const area = element;
+        raw = area.value || area.placeholder || "";
+        placeholder3 = !area.value && Boolean(raw);
+      } else if (tag === "SELECT") {
+        const select = element;
+        raw = ((_a2 = select.options[select.selectedIndex]) == null ? void 0 : _a2.textContent) || "";
+      } else return;
+      raw = raw.replace(/\u00a0/g, " ");
+      const lines = (tag === "TEXTAREA" ? raw.split(/\r?\n/) : [raw.replace(/\s+/g, " ")]).map((line) => line.trim()).filter(Boolean);
+      if (!lines.length) return;
+      const px = (value) => {
+        const n = Number.parseFloat(value);
+        return Number.isFinite(n) ? n : 0;
+      };
+      const left = rect.left + px(style.borderLeftWidth) + px(style.paddingLeft);
+      const right = rect.right - px(style.borderRightWidth) - px(style.paddingRight);
+      const top = rect.top + px(style.borderTopWidth) + px(style.paddingTop);
+      const bottom = rect.bottom - px(style.borderBottomWidth) - px(style.paddingBottom);
+      if (right - left < 2 || bottom - top < 2) return;
+      let fontSize = Number.parseFloat(style.fontSize);
+      if (!Number.isFinite(fontSize) || fontSize < 1 || fontSize > 512) return;
+      let fontWeight = style.fontWeight;
+      let fontStyleValue = style.fontStyle;
+      const baseAlpha = style.color ? colorAlpha(style.color) : 1;
+      let color = baseAlpha === 0 ? null : androidColor(style.color) || "#111111";
+      let placeholderOpacity = 1;
+      if (placeholder3) {
+        let ps = null;
+        try {
+          ps = view.getComputedStyle(element, "::placeholder");
+        } catch (e) {
+          ps = null;
+        }
+        const psColor = (ps == null ? void 0 : ps.color) || "";
+        if (psColor) {
+          const alpha = colorAlpha(psColor);
+          if (alpha === 0) return;
+          const parsedColor = androidColor(psColor);
+          if (parsedColor) color = parsedColor;
+        }
+        const psSize = ps ? Number.parseFloat(ps.fontSize) : Number.NaN;
+        if (Number.isFinite(psSize) && psSize >= 1 && psSize <= 512) fontSize = psSize;
+        if (ps == null ? void 0 : ps.fontWeight) fontWeight = ps.fontWeight;
+        if (ps == null ? void 0 : ps.fontStyle) fontStyleValue = ps.fontStyle;
+        if (ps == null ? void 0 : ps.opacity) {
+          placeholderOpacity = Number.parseFloat(ps.opacity);
+          if (Number.isFinite(placeholderOpacity) && placeholderOpacity <= 0) return;
+        }
+        if (!color) color = "#757575";
+      } else if (!color) return;
+      const weight = Number.parseInt(fontWeight, 10);
+      const bold = /bold/i.test(fontWeight) || Number.isFinite(weight) && weight >= 600;
+      const italic = /italic|oblique/i.test(fontStyleValue || "");
+      const lineHeightCss = Number.parseFloat(style.lineHeight);
+      const lineHeight = Number.isFinite(lineHeightCss) && lineHeightCss > 0 ? lineHeightCss : fontSize * 1.25;
+      const contentWidth = right - left;
+      const contentHeight = bottom - top;
+      const startY = tag === "TEXTAREA" ? top : top + Math.max(0, (contentHeight - lineHeight) / 2);
+      let align = style.textAlign || "left";
+      if (align === "start") align = style.direction === "rtl" ? "right" : "left";
+      for (let index = 0; index < lines.length && index < 20; index++) {
+        const lineText = truncateUtf162(lines[index], MAX_STRUCTURED_TEXT_LINE_CHARS);
+        if (!lineText.trim()) continue;
+        const measured = estimateControlTextWidth(lineText, fontSize, style.fontFamily, bold, italic);
+        const width2 = Math.min(contentWidth, Math.max(fontSize, measured + fontSize * 0.12));
+        const indent = index === 0 ? Math.max(0, px(style.textIndent)) : 0;
+        let x = left + indent;
+        if (align === "center") x = left + (contentWidth - width2) / 2 + indent;
+        else if (align === "right" || align === "end") x = right - width2;
+        if (x + width2 > right + 0.5) x = Math.max(left, right - width2);
+        const y = startY + index * lineHeight;
+        if (y >= bottom) break;
+        record({
+          type: "text",
+          text: lineText,
+          x: rounded2(x + view.scrollX),
+          y: rounded2(y + view.scrollY),
+          width: rounded2(Math.min(width2, right - x)),
+          height: rounded2(Math.min(lineHeight, bottom - y)),
+          fontSize,
+          bold,
+          italic,
+          color,
+          clipX: true
+        }, element);
+      }
+    };
+    const omittedFixedOverlays = findOverlappingFixedOverlays(document2, view);
+    const omittedNodes = /* @__PURE__ */ new WeakSet();
+    let omittedNodeBudget = 5e3;
+    for (const root of omittedFixedOverlays) {
+      omittedNodes.add(root);
+      for (const sub of root.querySelectorAll("*")) {
+        if (omittedNodeBudget-- <= 0) break;
+        omittedNodes.add(sub);
+      }
+    }
     const walker = document2.createTreeWalker(
       document2.body,
       1 | 4
@@ -1670,7 +4084,7 @@
       if (current.nodeType === view.Node.TEXT_NODE) {
         const text = current;
         const parent = text.parentElement;
-        if (!parent || !(text.textContent || "").trim() || parent.closest("svg,canvas,script,style,noscript,iframe,object,embed") || !visibleTextParent(parent, view)) {
+        if (!parent || omittedNodes.has(parent) || !(text.textContent || "").trim() || parent.closest("svg,canvas,script,style,noscript,iframe,object,embed") || !visibleTextParent(parent, view)) {
           current = walker.nextNode();
           continue;
         }
@@ -1680,20 +4094,28 @@
           current = walker.nextNode();
           continue;
         }
+        const fontSize = Number.parseFloat(style2.fontSize);
+        if (!Number.isFinite(fontSize) || fontSize < 1) {
+          current = walker.nextNode();
+          continue;
+        }
+        if (fontSize > 512) {
+          truncatedText = true;
+          current = walker.nextNode();
+          continue;
+        }
         const laidOut2 = textNodeLines(document2, text, options);
         if (!laidOut2.complete) truncatedText = true;
         const weight = Number.parseInt(style2.fontWeight, 10);
         const bold = /bold/i.test(style2.fontWeight) || Number.isFinite(weight) && weight >= 600;
-        const fontSize = Number.parseFloat(style2.fontSize);
         const color = androidColor(style2.color) || "#111111";
         for (const line of laidOut2.lines) {
-          if (!Number.isFinite(fontSize) || fontSize < 1 || fontSize > 512) {
-            truncatedText = true;
-            continue;
-          }
+          const lineText = truncateUtf162(line.text, MAX_STRUCTURED_TEXT_LINE_CHARS);
+          if (lineText.length !== line.text.length) truncatedText = true;
+          if (!lineText.trim()) continue;
           record({
             type: "text",
-            text: line.text,
+            text: lineText,
             x: rounded2(line.rect.left + view.scrollX),
             y: rounded2(line.rect.top + view.scrollY),
             width: rounded2(line.rect.width),
@@ -1701,15 +4123,18 @@
             fontSize,
             bold,
             italic: /italic|oblique/i.test(style2.fontStyle),
-            color
-          });
+            color,
+            clipX: line.clipX === true
+          }, text);
         }
         current = walker.nextNode();
         continue;
       }
       const element = current;
       const tag = element.tagName.toUpperCase();
-      if (element.matches(OWN_UI2) || element.closest(OWN_UI2) || ((_b = element.parentElement) == null ? void 0 : _b.closest("svg,canvas")) || element.closest("[hidden],[aria-hidden='true'],[inert],script,style,noscript,iframe,object,embed") || !visibleTextParent(element, view)) {
+      const textVisible = visibleTextParent(element, view);
+      const decorationOnly = !textVisible && visibleDecorationParent(element, view);
+      if (omittedNodes.has(element) || element.matches(OWN_UI2) || element.closest(OWN_UI2) || ((_b = element.parentElement) == null ? void 0 : _b.closest("svg,canvas")) || element.closest("[hidden],[inert],script,style,noscript,iframe,object,embed") || !textVisible && !decorationOnly) {
         current = walker.nextNode();
         continue;
       }
@@ -1740,7 +4165,30 @@
       else if (rect.width > 0 && rect.height > 0) {
         const complex = Boolean(style.backgroundImage && style.backgroundImage !== "none" || style.clipPath && style.clipPath !== "none" || style.maskImage && style.maskImage !== "none");
         if (complex) addFallback(element, "fallback", true, true);
-        else decoration(element, style, rect, view).forEach(record);
+        else {
+          const visible = elementVisibleBox(element);
+          if (visible) {
+            const ancestorClip = visibleAncestorClipBox(document2, element);
+            const shadowClip = {
+              x: Math.max(0, ancestorClip.left + view.scrollX),
+              y: Math.max(0, ancestorClip.top + view.scrollY),
+              right: Math.min(width, ancestorClip.right + view.scrollX),
+              bottom: Math.min(height, ancestorClip.bottom + view.scrollY)
+            };
+            for (const item of boxShadowRects(style, rect, Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0), view)) {
+              const clipped = clampStructuredRect(item, shadowClip);
+              if (clipped) record(clipped, element);
+            }
+            for (const item of decoration(element, style, rect, view)) {
+              const clipped = clampStructuredRect(item, visible);
+              if (clipped) record(clipped, element);
+            }
+            drawPseudoIcons(element, rect, visible);
+          }
+        }
+      }
+      if (textVisible && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) {
+        addControlText(element, tag, style, rect, textVisible);
       }
       current = walker.nextNode();
     }
@@ -1749,9 +4197,12 @@
     let complexFallbacks = 0;
     let totalCharacters = 0;
     const failedRefs = /* @__PURE__ */ new Set();
+    const fallbackWarnings = [];
+    let fatal = false;
+    let budgetStopped = false;
     const worker = async () => {
       var _a2;
-      while (cursor < fallbackTasks.length) {
+      while (!fatal && !budgetStopped && cursor < fallbackTasks.length) {
         checkpoint2(options);
         const index = cursor++;
         const task = fallbackTasks[index];
@@ -1759,12 +4210,24 @@
           const resource = await rasterizeIndependentElement(document2, task.element, __spreadProps(__spreadValues({}, options), {
             decorationOnly: task.decorationOnly
           }));
+          if (totalCharacters + resource.data.length > MAX_TOTAL_IMAGE_CHARS2) {
+            budgetStopped = true;
+            failedRefs.add(task.ref);
+            failedFallbacks++;
+            break;
+          }
           totalCharacters += resource.data.length;
-          if (totalCharacters > MAX_TOTAL_IMAGE_CHARS2) throw new Error("TOO_LARGE");
           resources[task.ref] = resource;
+          if (resource.warnings) {
+            for (const warning of resource.warnings) if (!fallbackWarnings.includes(warning)) fallbackWarnings.push(warning);
+          }
           if (task.complex) complexFallbacks++;
         } catch (error) {
-          if (error instanceof Error && ["CANCELLED", "TOO_LARGE"].includes(error.message)) throw error;
+          const code = error instanceof Error ? error.message : "UNKNOWN";
+          if (code === "CANCELLED") {
+            fatal = true;
+            throw error;
+          }
           failedRefs.add(task.ref);
           failedFallbacks++;
         } finally {
@@ -1773,11 +4236,52 @@
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, fallbackTasks.length) }, worker));
-    const finalElements = records.filter((item) => !(item.element.type === "image" && failedRefs.has(item.element.ref))).sort((a, b) => a.order - b.order).map((item) => item.element);
+    const comparePaintOrder = (a, b) => {
+      const shared = Math.min(a.key.length, b.key.length);
+      for (let i = 0; i < shared; i++) if (a.key[i] !== b.key[i]) return a.key[i] - b.key[i];
+      if (a.key.length !== b.key.length) return a.key.length - b.key.length;
+      return a.order - b.order;
+    };
+    const overlapFraction = (a, b) => {
+      const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+      if (w <= 0 || h <= 0) return 0;
+      const smaller = Math.min(a.width * a.height, b.width * b.height);
+      return smaller > 0 ? w * h / smaller : 0;
+    };
+    const domOrdered = records.filter((item) => !(item.element.type === "image" && failedRefs.has(item.element.ref))).sort((a, b) => a.order - b.order);
+    const paintOrdered = [];
+    for (let i = domOrdered.length - 1; i >= 0; i--) {
+      const item = domOrdered[i];
+      let insertAt = 0;
+      for (let j = paintOrdered.length - 1; j >= 0; j--) {
+        const later = paintOrdered[j];
+        if (later.element.type !== "rect" && later.element.type !== "image") continue;
+        const overlap = overlapFraction(item.element, later.element);
+        const threshold = item.element.type === "text" ? 0.15 : 0.3;
+        if (overlap < threshold) continue;
+        if (comparePaintOrder(item, later) <= 0) continue;
+        insertAt = j + 1;
+        break;
+      }
+      paintOrdered.splice(insertAt, 0, item);
+    }
+    const finalElements = paintOrdered.map((item) => item.element);
     if (!finalElements.length) throw new Error("EMPTY_PAGE");
+    const textLineSpans = finalElements.filter((element) => element.type === "text").map((element) => ({ top: element.y, bottom: element.y + element.height }));
+    const cardKeepSpans = collectCardKeepSpans(document2, view, width, height, idealHeight, __spreadProps(__spreadValues({}, options), { omitElements: omittedNodes }));
+    const keepSpans = [...textLineSpans, ...cardKeepSpans];
+    const plan = planStructuredSlices(height, idealHeight, boundaryHints, (_c = options.maxPages) != null ? _c : MAX_STRUCTURED_PAGES, keepSpans, options);
+    if (!plan.slices.length) throw new Error("EMPTY_PAGE");
+    if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u7ED3\u6784\u5316\u5143\u7D20\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
+    if (plan.linesCut) warnings.push(`${plan.linesCut} \u5904\u53D7\u4FDD\u62A4\u6587\u672C\u884C\u6216\u5361\u7247\u533A\u95F4\u56E0\u7F3A\u5C11\u5B89\u5168\u5206\u9875\u95F4\u9699\u88AB\u5207\u5206`);
+    if (omittedFixedOverlays.length) warnings.push("\u5DF2\u7701\u7565\u906E\u6321\u6B63\u6587\u7684\u60AC\u6D6E\u56FA\u5B9A\u5F15\u5BFC\u6761\u6216\u5F39\u7A97\uFF08\u5982 App \u4E0B\u8F7D\u60AC\u6D6E\u6309\u94AE\u3001Cookie \u540C\u610F\u5F39\u7A97\uFF09");
+    if (budgetStopped) warnings.push("\u5C40\u90E8\u56FE\u50CF\u8D44\u6E90\u8FBE\u5230\u603B\u9884\u7B97\u4E0A\u9650\uFF0C\u5DF2\u4FDD\u7559\u6587\u672C\u4E0E\u5DF2\u5B8C\u6210\u56FE\u50CF\u5E76\u8DF3\u8FC7\u540E\u7EED\u5C40\u90E8\u964D\u7EA7\u56FE");
+    if (pseudoIconFailures) warnings.push(`${pseudoIconFailures} \u4E2A\u56FE\u6807\u5B57\u4F53\u4F2A\u5143\u7D20\u65E0\u6CD5\u6805\u683C\u5316\uFF0C\u5DF2\u8DF3\u8FC7`);
+    for (const warning of fallbackWarnings) warnings.push(warning);
     const laidOut = layoutStructuredElements(finalElements, plan.slices, width);
-    const collectedLinks = collectStructuredLinks(document2, view, width, height, options);
-    const linkLayout = layoutStructuredLinks(collectedLinks.links, collectedLinks.destinations, plan.slices, width);
+    const collectedLinks = collectStructuredLinks(document2, view, width, height, __spreadProps(__spreadValues({}, options), { omitElements: omittedNodes }));
+    const linkLayout = layoutStructuredLinks(collectedLinks.links, collectedLinks.destinations, plan.slices, width, options);
     if (truncatedText || laidOut.truncated) warnings.push("\u53EF\u89C1\u5143\u7D20\u8FC7\u591A\u6216\u5750\u6807\u4E0D\u53D7\u652F\u6301\uFF0C\u7ED3\u6784\u5316\u5185\u5BB9\u5DF2\u6309\u5B89\u5168\u4E0A\u9650\u622A\u65AD");
     if (collectedLinks.skipped) warnings.push(`${collectedLinks.skipped} \u4E2A\u65E0\u6548\u3001\u4E0D\u53EF\u89C1\u6216\u4E0D\u5B89\u5168\u7684\u94FE\u63A5\u5DF2\u8DF3\u8FC7`);
     if (collectedLinks.truncated || linkLayout.truncated) warnings.push("\u94FE\u63A5\u6216\u5185\u90E8\u76EE\u6807\u8D85\u8FC7\u5B89\u5168\u4E0A\u9650\uFF0C\u5DF2\u6309\u987A\u5E8F\u622A\u65AD");
@@ -1940,7 +4444,7 @@
       partial.margins = { top: 0, right: 0, bottom: 0, left: 0 };
     } else if (rawMargins === "default") {
       partial.margins = __spreadValues({}, DEFAULT_MARGINS);
-    } else if (rawMargins) {
+    } else if (typeof rawMargins === "string" && rawMargins) {
       const parts = rawMargins.split(",").map((p) => p.trim());
       if (parts.length === 4 && parts.every((p) => p !== "")) {
         const nums = parts.map((p) => Number(p));
@@ -1962,12 +4466,14 @@
   }
 
   // src/main.ts
+  var SCRIPT_VERSION = "0.3.14";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
   var IMAGE_CONCURRENCY = 4;
   var PAGE_BUDGET_MS = 18e4;
   var IMAGE_BUDGET_MS = 9e4;
   var TOTAL_BUDGET_MS = 8 * 6e4;
+  var menusRegistered = false;
   function layoutMode() {
     const saved = readValue("layoutMode", "structured");
     return saved === "visual" || saved === "article" ? saved : "structured";
@@ -1985,17 +4491,54 @@
   function sleep2(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
-  function openBridgeApp() {
+  function jobIdentifier(job) {
+    var _a;
+    if (!job) return null;
+    const id = (_a = job.id) != null ? _a : job.jobId;
+    return typeof id === "string" && id ? id : null;
+  }
+  function throwForTerminalJob(job) {
+    if (!job || typeof job.state !== "string") return;
+    if (job.state === "CANCELLED") {
+      const error = new Error("CANCELLED");
+      error.terminalJob = true;
+      throw error;
+    }
+    if (job.state === "FAILED") {
+      const reason = typeof job.error === "string" && job.error.trim() ? job.error : "GENERATION_FAILED";
+      const error = new Error(reason);
+      error.terminalJob = true;
+      throw error;
+    }
+  }
+  function openBridgeApp(userGesture = false) {
+    var _a, _b;
+    if (typeof document === "undefined") return;
     const uri = `pdfblitzkrieg://connect?token=${encodeURIComponent(token())}`;
     const frame = document.createElement("iframe");
     frame.style.display = "none";
     frame.src = uri;
     document.documentElement.append(frame);
-    setTimeout(() => frame.remove(), 4e3);
+    const frameTimer = setTimeout(() => frame.remove(), 4e3);
+    (_a = frameTimer.unref) == null ? void 0 : _a.call(frameTimer);
+    if (userGesture) {
+      const anchor = document.createElement("a");
+      anchor.href = uri;
+      anchor.textContent = "\u70B9\u51FB\u6253\u5F00 PDF Blitzkrieg App \u5B8C\u6210\u914D\u5BF9";
+      anchor.style.cssText = "position:fixed;top:12px;left:12px;z-index:2147483647;background:#17243b;color:#fff;padding:10px 14px;border-radius:8px;font:14px system-ui";
+      document.documentElement.append(anchor);
+      try {
+        anchor.click();
+      } catch (e) {
+      }
+      const anchorTimer = setTimeout(() => anchor.remove(), 15e3);
+      (_b = anchorTimer.unref) == null ? void 0 : _b.call(anchorTimer);
+    }
   }
   function install() {
-    if (document.getElementById(BUTTON_ID)) return;
-    if (typeof GM_registerMenuCommand === "function") {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    if (window.top !== window.self) return;
+    if (!menusRegistered && typeof GM_registerMenuCommand === "function") {
       GM_registerMenuCommand("\u8BBE\u7F6E\u672C\u5730\u6865\u4EE4\u724C", () => {
         var _a;
         const entered = (_a = prompt("\u7C98\u8D34 PDF Blitzkrieg App \u4E2D\u663E\u793A\u7684\u4EE4\u724C", "")) == null ? void 0 : _a.trim();
@@ -2007,6 +4550,13 @@
         writeValue("token", entered);
         writeValue("bridgePort", 0);
         alert("\u4EE4\u724C\u5DF2\u4FDD\u5B58");
+      });
+      GM_registerMenuCommand("\u6253\u5F00\u672C\u5730 App \u914D\u5BF9", () => {
+        try {
+          openBridgeApp(true);
+        } catch (e) {
+        }
+        alert("\u5DF2\u5C1D\u8BD5\u62C9\u8D77 PDF Blitzkrieg App\u3002\u82E5\u672A\u81EA\u52A8\u6253\u5F00\uFF0C\u8BF7\u624B\u52A8\u6253\u5F00 App \u590D\u5236\u4EE4\u724C\uFF0C\u6216\u4F7F\u7528\u83DC\u5355\u300C\u8BBE\u7F6E\u672C\u5730\u6865\u4EE4\u724C\u300D\u7C98\u8D34\u3002");
       });
       GM_registerMenuCommand("\u4F7F\u7528\u5143\u7D20\u4FDD\u771F\u5E03\u5C40\uFF08\u9ED8\u8BA4\uFF09", () => {
         writeValue("layoutMode", "structured");
@@ -2054,7 +4604,9 @@
         writeValue("printPageRange", validated.pageRange);
         alert(confirmPrintOptions(validated));
       });
+      menusRegistered = true;
     }
+    if (document.getElementById(BUTTON_ID)) return;
     if (!document.getElementById(STYLE_ID)) {
       const style = document.createElement("style");
       style.id = STYLE_ID;
@@ -2064,7 +4616,7 @@
     const button = document.createElement("button");
     button.id = BUTTON_ID;
     button.type = "button";
-    button.textContent = "\u751F\u6210 PDF";
+    button.textContent = `\u751F\u6210 PDF \xB7 v${SCRIPT_VERSION}`;
     document.documentElement.append(button);
     const workflow = new Workflow(button);
     button.addEventListener("click", () => {
@@ -2073,34 +4625,67 @@
     });
   }
   var Workflow = class {
-    constructor(button) {
+    constructor(button, deps = {}) {
       this.button = button;
       this.running = false;
       this.cancelRequested = false;
       this.timeoutRequested = false;
       this.submissionInFlight = false;
-      this.port = null;
       this.jobId = null;
+      this.port = null;
       this.authToken = "";
+      this.postAttempted = false;
+      this.cancelController = null;
+      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m;
+      this.transport = {
+        findBridge: (_b = (_a = deps.transport) == null ? void 0 : _a.findBridge) != null ? _b : findBridge,
+        jsonRequest: (_d = (_c = deps.transport) == null ? void 0 : _c.jsonRequest) != null ? _d : jsonRequest
+      };
+      this.sleep = (_e = deps.sleep) != null ? _e : sleep2;
+      this.now = (_f = deps.now) != null ? _f : (() => Date.now());
+      this.imageResourceFn = (_g = deps.imageResource) != null ? _g : imageResource;
+      this.normalizeImageFn = (_h = deps.normalizeImageResource) != null ? _h : normalizeImageResource;
+      this.extractDocumentFn = (_i = deps.extractDocument) != null ? _i : extractDocument;
+      this.captureStructuredFn = (_j = deps.captureStructuredDocument) != null ? _j : captureStructuredDocument;
+      this.captureVisualFn = (_k = deps.captureVisualDocument) != null ? _k : captureVisualDocument;
+      this.preparePageFn = (_l = deps.preparePage) != null ? _l : preparePage;
+      this.openAppFn = (_m = deps.openBridgeApp) != null ? _m : (() => openBridgeApp(false));
     }
     status(text) {
       this.button.textContent = text;
     }
     checkpoint() {
-      if (this.cancelRequested) throw new Error("CANCELLED");
+      var _a;
+      if (this.cancelRequested || ((_a = this.cancelController) == null ? void 0 : _a.signal.aborted)) throw new Error("CANCELLED");
+    }
+    request(port, method, path, body, timeout = 15e3) {
+      const extra = {};
+      if (this.cancelController) extra.signal = this.cancelController.signal;
+      return this.transport.jsonRequest(port, method, path, this.authToken, body, timeout, extra);
     }
     async connect() {
       this.authToken = token();
-      let port = await findBridge();
+      let sawHealthy401 = false;
+      let port = await this.transport.findBridge();
+      this.checkpoint();
       if (port !== null) {
-        const auth = await jsonRequest(port, "GET", "/v1/jobs", this.authToken).catch(() => null);
+        const auth = await this.request(port, "GET", "/v1/jobs", void 0, 8e3).catch((error) => {
+          if (error instanceof Error && error.message === "CANCELLED") throw error;
+          return null;
+        });
+        this.checkpoint();
         if ((auth == null ? void 0 : auth.status) === 200) {
           this.port = port;
           return;
         }
         if ((auth == null ? void 0 : auth.status) === 401) {
+          sawHealthy401 = true;
           this.authToken = token();
-          const retry = await jsonRequest(port, "GET", "/v1/jobs", this.authToken).catch(() => null);
+          const retry = await this.request(port, "GET", "/v1/jobs", void 0, 8e3).catch((error) => {
+            if (error instanceof Error && error.message === "CANCELLED") throw error;
+            return null;
+          });
+          this.checkpoint();
           if ((retry == null ? void 0 : retry.status) === 200) {
             this.port = port;
             return;
@@ -2109,36 +4694,55 @@
       }
       this.status("\u6B63\u5728\u542F\u52A8 PDF Blitzkrieg\u2026");
       try {
-        openBridgeApp();
+        this.openAppFn();
       } catch (e) {
       }
-      const deadline = Date.now() + 15e3;
-      while (Date.now() < deadline) {
+      const deadline = this.now() + 15e3;
+      while (this.now() < deadline) {
         this.checkpoint();
-        await sleep2(900);
-        port = await findBridge();
+        const remainingBeforeSleep = deadline - this.now();
+        if (remainingBeforeSleep < 500) break;
+        await this.sleep(Math.min(900, Math.max(0, remainingBeforeSleep - 500)));
+        this.checkpoint();
+        port = await this.transport.findBridge();
+        this.checkpoint();
         if (port === null) continue;
-        const auth = await jsonRequest(port, "GET", "/v1/jobs", this.authToken).catch(() => null);
+        const remaining = deadline - this.now();
+        if (remaining < 500) break;
+        const auth = await this.request(port, "GET", "/v1/jobs", void 0, Math.max(500, Math.min(5e3, remaining))).catch((error) => {
+          if (error instanceof Error && error.message === "CANCELLED") throw error;
+          return null;
+        });
+        this.checkpoint();
         if ((auth == null ? void 0 : auth.status) === 200) {
           this.port = port;
           return;
         }
-        if ((auth == null ? void 0 : auth.status) === 401) continue;
+        if ((auth == null ? void 0 : auth.status) === 401) {
+          sawHealthy401 = true;
+          continue;
+        }
       }
-      throw new Error("NO_BRIDGE");
+      throw new Error(sawHealthy401 ? "TOKEN_MISMATCH" : "NO_BRIDGE");
     }
     async loadContract() {
+      var _a;
       this.status("\u7B49\u5F85\u9875\u9762\u4E0E\u56FE\u7247\u5C31\u7EEA\u2026");
       let timer;
       let pageTimedOut = false;
-      const shouldCancel = () => this.cancelRequested || pageTimedOut;
+      const shouldCancel = () => {
+        var _a2;
+        return this.cancelRequested || pageTimedOut || Boolean((_a2 = this.cancelController) == null ? void 0 : _a2.signal.aborted);
+      };
+      const cancelSignal = (_a = this.cancelController) == null ? void 0 : _a.signal;
       try {
         return await Promise.race([
           (async () => {
-            await preparePage(document, { shouldCancel });
+            await this.preparePageFn(document, { shouldCancel });
             this.checkpoint();
             const print = printOptionsFromStorage(readValue);
-            const ratio = computeContentGeometry(print).contentRatio;
+            const geometry = computeContentGeometry(print);
+            const ratio = geometry.contentRatio;
             const attachPrint = (extracted) => {
               extracted.contract.meta.print = {
                 paper: print.paper,
@@ -2146,20 +4750,22 @@
                 margins: __spreadValues({}, print.margins),
                 pageRange: print.pageRange
               };
+              extracted.contract.meta.scriptVersion = SCRIPT_VERSION;
               return extracted;
             };
             if (layoutMode() === "article") {
               this.status("\u6B63\u5728\u91CD\u6392\u6B63\u6587\u2026");
-              const extracted = extractDocument(document);
-              if (extracted.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
+              const extracted = this.extractDocumentFn(document);
+              if (!extracted.contract.pages.some((page) => page.blocks.length > 0)) throw new Error("EMPTY_PAGE");
               return attachPrint(extracted);
             }
             const mode = layoutMode();
             this.status(mode === "structured" ? "\u6B63\u5728\u63D0\u53D6\u72EC\u7ACB\u7F51\u9875\u5143\u7D20\u2026" : "\u6B63\u5728\u4FDD\u7559\u6574\u9875\u89C6\u89C9\u5FEB\u7167\u2026");
             try {
               if (mode === "structured") {
-                const structured = await captureStructuredDocument(document, {
+                const structured = await this.captureStructuredFn(document, {
                   shouldCancel,
+                  signal: cancelSignal,
                   onProgress: (completed, total) => {
                     if (this.running && total > 0) this.status(`\u5904\u7406\u72EC\u7ACB\u56FE\u6807\u4E0E\u5C40\u90E8\u5185\u5BB9 ${completed}/${total}\u2026`);
                   },
@@ -2168,13 +4774,15 @@
                 if (!structured.contract.pages.length) throw new Error("EMPTY_PAGE");
                 return attachPrint(structured);
               }
-              const visual = await captureVisualDocument(document, {
+              const visual = await this.captureVisualFn(document, {
                 shouldCancel,
+                signal: cancelSignal,
                 onProgress: (completed, total, phase) => {
                   if (!this.running) return;
                   this.status(phase === "resources" ? `\u5185\u8054\u89C6\u89C9\u8D44\u6E90 ${completed}/${total}\u2026` : `\u6E32\u67D3\u7F51\u9875\u5207\u7247 ${completed}/${total}\u2026`);
                 },
-                contentRatio: ratio
+                contentRatio: ratio,
+                contentWidth: geometry.contentWidth
               });
               if (!visual.contract.pages.length) throw new Error("EMPTY_PAGE");
               return attachPrint(visual);
@@ -2183,9 +4791,9 @@
               if (code === "CANCELLED" || code === "PAGE_TIMEOUT") throw error;
               console.warn(`PDF Blitzkrieg ${mode} capture failed; using article fallback`, error);
               this.status(mode === "structured" ? "\u5143\u7D20\u63D0\u53D6\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026" : "\u89C6\u89C9\u5FEB\u7167\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026");
-              const fallback = extractDocument(document);
+              const fallback = this.extractDocumentFn(document);
               fallback.warnings.unshift(mode === "structured" ? `\u5143\u7D20\u4FDD\u771F\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u5E03\u5C40` : `\u6574\u9875\u5FEB\u7167\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40`);
-              if (fallback.contract.pages[0].blocks.length === 0) throw new Error("EMPTY_PAGE");
+              if (!fallback.contract.pages.some((page) => page.blocks.length > 0)) throw new Error("EMPTY_PAGE");
               return attachPrint(fallback);
             }
           })(),
@@ -2204,23 +4812,28 @@
       let cursor = 0;
       let completed = 0;
       let totalCharacters = Object.values(extracted.contract.resources).reduce((sum, resource) => sum + resource.data.length, 0);
-      const deadline = Date.now() + IMAGE_BUDGET_MS;
+      const deadline = this.now() + IMAGE_BUDGET_MS;
       const worker = async () => {
         while (cursor < extracted.images.length) {
           this.checkpoint();
-          if (Date.now() >= deadline) throw new Error("IMAGE_TIMEOUT");
+          if (this.now() >= deadline) throw new Error("IMAGE_TIMEOUT");
           const index = cursor++;
           const image = extracted.images[index];
           this.status(`\u5904\u7406\u56FE\u7247 ${Math.min(completed + 1, extracted.images.length)}/${extracted.images.length}\u2026`);
           try {
-            let resource = await imageResource(image, { allowBrowserFormats: extracted.contract.version >= 2 });
-            if (extracted.contract.version >= 2) resource = await normalizeImageResource(document, resource);
+            let resource = await this.imageResourceFn(image, __spreadValues({
+              allowBrowserFormats: extracted.contract.version >= 2
+            }, this.cancelController ? { signal: this.cancelController.signal } : {}));
+            this.checkpoint();
+            if (extracted.contract.version >= 2) {
+              resource = await this.normalizeImageFn(document, resource, this.cancelController ? { signal: this.cancelController.signal } : {});
+            }
             this.checkpoint();
             totalCharacters += resource.data.length;
             if (totalCharacters > 44 * 1024 * 1024) throw new Error("TOO_LARGE");
             extracted.contract.resources[image.ref] = resource;
           } catch (error) {
-            if (error instanceof Error && ["CANCELLED", "TOO_LARGE"].includes(error.message)) throw error;
+            if (this.cancelRequested || error instanceof Error && ["CANCELLED", "TOO_LARGE"].includes(error.message)) throw error;
             extracted.warnings.push(`\u5DF2\u8DF3\u8FC7\u56FE\u7247 ${image.ref}`);
             for (const page of extracted.contract.pages) {
               page.blocks = page.blocks.map((block) => {
@@ -2239,69 +4852,101 @@
       this.checkpoint();
     }
     async recoverJob(port, submittedAt) {
-      const response = await jsonRequest(port, "GET", "/v1/jobs", this.authToken, void 0, 8e3);
-      if (response.status !== 200 || !Array.isArray(response.body.jobs)) return null;
-      const jobs = response.body.jobs.filter((job) => Number(job.createdAt || 0) >= submittedAt - 2e3);
-      jobs.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
-      return jobs[0] || null;
+      var _a;
+      const response = await this.transport.jsonRequest(port, "GET", "/v1/jobs", this.authToken, void 0, 8e3);
+      if (response.status !== 200 || !Array.isArray((_a = response.body) == null ? void 0 : _a.jobs)) return null;
+      const jobs = response.body.jobs.filter((job) => job && Number(job.createdAt || 0) >= submittedAt - 2e3 && jobIdentifier(job));
+      return jobs.length === 1 ? jobs[0] : null;
     }
     async pollJob(id) {
       let failures = 0;
       while (true) {
         this.checkpoint();
+        let retryable = false;
         try {
-          const response = await jsonRequest(this.port, "GET", `/v1/jobs/${encodeURIComponent(id)}`, this.authToken, void 0, 8e3);
-          if (response.status === 200) {
+          const response = await this.request(this.port, "GET", `/v1/jobs/${encodeURIComponent(id)}`, void 0, 8e3);
+          if (response.status === 200 && response.body && typeof response.body.state === "string") {
             failures = 0;
             const job = response.body;
-            if (job.state === "COMPLETE") return job;
-            if (job.state === "FAILED" || job.state === "CANCELLED") throw new Error(job.error || "GENERATION_FAILED");
+            if (job.state === "COMPLETE") {
+              if (this.cancelRequested) throw new Error("CANCELLED_AFTER_COMMIT");
+              return job;
+            }
+            throwForTerminalJob(job);
             this.status(job.totalPages > 0 ? `\u751F\u6210 PDF ${job.completedPages}/${job.totalPages} \u9875\u2026` : "\u6B63\u5728\u751F\u6210 PDF\u2026");
           } else if (response.status === 404) {
             throw new Error("JOB_LOST");
-          } else if (++failures >= 3) {
-            throw new Error("BRIDGE_DISCONNECTED");
+          } else {
+            retryable = true;
           }
         } catch (error) {
-          if (error instanceof Error && ["CANCELLED", "JOB_LOST", "BRIDGE_DISCONNECTED"].includes(error.message)) throw error;
-          if (error instanceof Error && !["NETWORK", "TIMEOUT"].includes(error.message)) throw error;
-          if (++failures >= 3) {
-            const replacement = await findBridge();
+          if (error == null ? void 0 : error.terminalJob) throw error;
+          if (error instanceof Error && ["CANCELLED", "CANCELLED_AFTER_COMMIT", "JOB_LOST"].includes(error.message)) throw error;
+          if (!(error instanceof Error) || !["NETWORK", "TIMEOUT"].includes(error.message)) {
+            if (!retryable) throw error;
+          }
+          retryable = true;
+        }
+        if (retryable) {
+          failures++;
+          if (failures >= 3) {
+            const replacement = await this.transport.findBridge();
+            this.checkpoint();
             if (replacement !== null) {
               this.port = replacement;
               failures = 0;
             } else throw new Error("BRIDGE_DISCONNECTED");
           }
         }
-        await sleep2(700);
+        await this.sleep(700);
       }
     }
     async generate(extracted) {
+      var _a;
       this.status("\u6B63\u5728\u63D0\u4EA4\u751F\u6210\u4EFB\u52A1\u2026");
       let job = null;
-      const submittedAt = Date.now();
+      const submittedAt = this.now();
       this.submissionInFlight = true;
+      this.postAttempted = true;
       try {
-        const response = await jsonRequest(this.port, "POST", "/v1/generate", this.authToken, JSON.stringify(extracted.contract), 13e4);
+        const response = await this.request(this.port, "POST", "/v1/generate", JSON.stringify(extracted.contract), 13e4);
         if (response.status === 200 || response.status === 202) job = response.body;
         else if (response.status === 409) throw new Error("BUSY");
         else if (response.status === 413) throw new Error("TOO_LARGE");
         else if (response.status === 401) throw new Error("TOKEN_MISMATCH");
-        else throw new Error(response.body.error || `HTTP_${response.status}`);
+        else throw new Error(((_a = response.body) == null ? void 0 : _a.error) || `HTTP_${response.status}`);
       } catch (error) {
-        if (!(error instanceof Error) || !["NETWORK", "TIMEOUT"].includes(error.message)) throw error;
-        await sleep2(1e3);
-        job = await this.recoverJob(this.port, submittedAt).catch(() => null);
+        const code = error instanceof Error ? error.message : "GENERATION_FAILED";
+        if (code === "CANCELLED" || this.cancelRequested) throw new Error(this.timeoutRequested ? "TIMEOUT" : "CANCELLED");
+        if (!["NETWORK", "TIMEOUT"].includes(code)) throw error;
+        await this.sleep(1e3);
+        this.checkpoint();
+        job = await this.recoverJob(this.port, submittedAt).catch((recoverError) => {
+          if (recoverError instanceof Error && recoverError.message === "CANCELLED") throw recoverError;
+          return null;
+        });
         if (!job) throw new Error("RESULT_UNKNOWN");
-        if (job.state === "FAILED" || job.state === "CANCELLED") throw new Error(job.error || "GENERATION_FAILED");
+        this.jobId = jobIdentifier(job);
+        throwForTerminalJob(job);
       } finally {
         this.submissionInFlight = false;
       }
       if (!job) throw new Error("GENERATION_FAILED");
-      if (job.state === "COMPLETE") return job;
-      this.jobId = typeof job.id === "string" ? job.id : null;
+      this.jobId = jobIdentifier(job) || this.jobId;
+      throwForTerminalJob(job);
+      if (job.state === "COMPLETE") {
+        if (this.cancelRequested) {
+          await this.cancelRemote();
+          throw new Error("CANCELLED_AFTER_COMMIT");
+        }
+        this.checkpoint();
+        return job;
+      }
       if (!this.jobId) throw new Error("GENERATION_FAILED");
-      if (this.cancelRequested) await this.cancelRemote();
+      if (this.cancelRequested) {
+        await this.cancelRemote();
+        throw new Error("CANCELLED");
+      }
       this.checkpoint();
       return await this.pollJob(this.jobId);
     }
@@ -2310,68 +4955,100 @@
       await this.connect();
       this.checkpoint();
       const extracted = await this.loadContract();
+      this.checkpoint();
       await this.loadImages(extracted);
+      this.checkpoint();
       const result = await this.generate(extracted);
-      if (result.outputUri) this.download(result.outputUri);
+      if (this.cancelRequested) {
+        this.button.style.background = "#526072";
+        this.status(this.friendlyError("CANCELLED_AFTER_COMMIT"));
+        return;
+      }
+      const downloaded = result.outputUri ? this.download(result.outputUri) : false;
       const failedPages = Number(result.failedPages || 0);
       const warningCount = Number(((_a = result.warnings) == null ? void 0 : _a.length) || 0) + extracted.warnings.length + failedPages;
       this.button.style.background = warningCount ? "#a15c00" : "#18794e";
       const layoutLabel = extracted.contract.meta.layout === "structured" ? "\u5143\u7D20\u4FDD\u771F" : extracted.contract.meta.layout === "visual" ? "\u6574\u9875\u5FEB\u7167" : "\u6B63\u6587\u91CD\u6392";
-      this.status(warningCount ? `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${warningCount} \u6761\u8B66\u544A` : `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${result.pages || 0} \u9875`);
+      const savedHint = result.outputUri && !downloaded ? " \xB7 \u5DF2\u4FDD\u5B58\u5230 \u4E0B\u8F7D/PDF Blitzkrieg" : "";
+      this.status(warningCount ? `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${warningCount} \u6761\u8B66\u544A${savedHint}` : `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${result.pages || 0} \u9875${savedHint}`);
       if (extracted.warnings.length) console.warn("PDF Blitzkrieg", extracted.warnings);
       if ((_b = result.warnings) == null ? void 0 : _b.length) console.warn("PDF Blitzkrieg", result.warnings);
     }
     async run() {
+      var _a;
       if (this.running) return;
       this.running = true;
       this.cancelRequested = false;
       this.timeoutRequested = false;
       this.submissionInFlight = false;
+      this.postAttempted = false;
       this.jobId = null;
+      this.cancelController = new AbortController();
       this.button.disabled = false;
       this.button.style.background = "#17243b";
       this.status("\u51C6\u5907\u751F\u6210 \xB7 \u70B9\u51FB\u53D6\u6D88");
       const timer = setTimeout(() => {
+        var _a2;
         this.timeoutRequested = true;
         this.cancelRequested = true;
         this.status("\u751F\u6210\u8D85\u65F6\uFF0C\u6B63\u5728\u53D6\u6D88\u5E76\u6E05\u7406\u2026");
-        void this.cancelRemote();
+        (_a2 = this.cancelController) == null ? void 0 : _a2.abort();
+        void this.cancelRemote(true);
       }, TOTAL_BUDGET_MS);
       try {
         await this.perform();
       } catch (error) {
         let code = error instanceof Error ? error.message : "GENERATION_FAILED";
-        if (this.timeoutRequested && code === "CANCELLED") code = "TIMEOUT";
-        await this.cancelRemote();
-        this.button.style.background = code === "CANCELLED" ? "#526072" : "#a42828";
+        if (code !== "CANCELLED_AFTER_COMMIT" && (this.cancelRequested || code === "CANCELLED")) {
+          code = this.timeoutRequested ? "TIMEOUT" : "CANCELLED";
+        }
+        if (this.timeoutRequested && code === "TIMEOUT") {
+        }
+        if (code !== "CANCELLED_AFTER_COMMIT") await this.cancelRemote(true);
+        const neutralCancel = code === "CANCELLED" || code === "TIMEOUT" || code === "CANCELLED_AFTER_COMMIT";
+        this.button.style.background = neutralCancel ? "#526072" : "#a42828";
         this.status(this.friendlyError(code));
-        console.error("PDF Blitzkrieg", error);
+        if (!neutralCancel) console.error("PDF Blitzkrieg", error);
       } finally {
         clearTimeout(timer);
         this.running = false;
         this.submissionInFlight = false;
         this.jobId = null;
+        this.cancelController = null;
         this.button.disabled = false;
-        setTimeout(() => {
+        const resetTimer = setTimeout(() => {
           if (!this.running) {
-            this.button.textContent = "\u751F\u6210 PDF";
+            this.button.textContent = `\u751F\u6210 PDF \xB7 v${SCRIPT_VERSION}`;
             this.button.style.background = "#17243b";
           }
         }, 6e3);
+        (_a = resetTimer.unref) == null ? void 0 : _a.call(resetTimer);
       }
     }
     async cancel() {
+      var _a;
       if (!this.running) return;
       this.cancelRequested = true;
       this.button.disabled = true;
       this.status("\u6B63\u5728\u53D6\u6D88\u5E76\u6E05\u7406\u2026");
+      (_a = this.cancelController) == null ? void 0 : _a.abort();
       await this.cancelRemote();
     }
-    async cancelRemote() {
-      if (!this.port || !this.jobId && !this.submissionInFlight) return;
+    async cancelRemote(force = false) {
+      if (!this.port || !this.jobId && !this.submissionInFlight && !(force && this.postAttempted)) return;
       const id = this.jobId || "active";
       try {
-        await jsonRequest(this.port, "POST", `/v1/jobs/${encodeURIComponent(id)}/cancel`, this.authToken, "{}", 5e3);
+        const response = await this.transport.jsonRequest(
+          this.port,
+          "POST",
+          `/v1/jobs/${encodeURIComponent(id)}/cancel`,
+          this.authToken,
+          "{}",
+          5e3
+        );
+        if ((response.status < 200 || response.status >= 300) && response.status !== 404) {
+          console.warn(`PDF Blitzkrieg cancel returned HTTP ${response.status}`);
+        }
       } catch (e) {
       }
     }
@@ -2379,6 +5056,8 @@
       switch (code) {
         case "CANCELLED":
           return "\u5DF2\u53D6\u6D88\uFF0C\u672A\u4FDD\u7559\u672A\u5B8C\u6210 PDF";
+        case "CANCELLED_AFTER_COMMIT":
+          return "\u5DF2\u53D6\u6D88\uFF0C\u4F46 PDF \u53EF\u80FD\u5DF2\u4FDD\u5B58\u5230 \u4E0B\u8F7D/PDF Blitzkrieg\uFF08\u672A\u81EA\u52A8\u6253\u5F00\uFF09";
         case "TIMEOUT":
           return "\u751F\u6210\u8D85\u65F6\uFF0C\u5DF2\u53D6\u6D88\u5E76\u6E05\u7406";
         case "PAGE_TIMEOUT":
@@ -2388,9 +5067,9 @@
         case "EMPTY_PAGE":
           return "\u672A\u8BFB\u53D6\u5230\u53EF\u751F\u6210\u5185\u5BB9\uFF0C\u8BF7\u5C55\u5F00\u9875\u9762\u540E\u91CD\u8BD5";
         case "NO_BRIDGE":
-          return "\u4ECD\u672A\u8FDE\u63A5\u672C\u5730\u6865\uFF1A\u8BF7\u6253\u5F00 App \u5E76\u4FDD\u6301\u540C\u673A\u6D4F\u89C8\u5668";
+          return "\u4ECD\u672A\u8FDE\u63A5\u672C\u5730\u6865\uFF1A\u8BF7\u624B\u52A8\u6253\u5F00 PDF Blitzkrieg App \u4FDD\u6301\u8FD0\u884C\uFF0C\u6216\u7528\u83DC\u5355\u300C\u6253\u5F00\u672C\u5730 App \u914D\u5BF9\u300D/\u300C\u8BBE\u7F6E\u672C\u5730\u6865\u4EE4\u724C\u300D\u914D\u5BF9";
         case "TOKEN_MISMATCH":
-          return "\u6865\u4EE4\u724C\u4E0D\u5339\u914D\uFF0C\u8BF7\u5728 App \u4E2D\u91CD\u65B0\u8FDE\u63A5";
+          return "\u6865\u4EE4\u724C\u4E0D\u5339\u914D\uFF1A\u8BF7\u6253\u5F00 App \u91CD\u65B0\u590D\u5236\u4EE4\u724C\uFF0C\u6216\u7528\u83DC\u5355\u300C\u8BBE\u7F6E\u672C\u5730\u6865\u4EE4\u724C\u300D\u7C98\u8D34";
         case "BUSY":
           return "\u5DF2\u6709 PDF \u6B63\u5728\u751F\u6210\uFF0C\u8BF7\u7B49\u5F85\u6216\u5148\u53D6\u6D88";
         case "TOO_LARGE":
@@ -2398,7 +5077,7 @@
         case "BRIDGE_DISCONNECTED":
           return "\u6865\u8FDE\u63A5\u4E2D\u65AD\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00 App";
         case "RESULT_UNKNOWN":
-          return "\u63D0\u4EA4\u7ED3\u679C\u672A\u77E5\uFF0C\u8BF7\u5728 App \u68C0\u67E5\u4EFB\u52A1\uFF0C\u672A\u81EA\u52A8\u91CD\u53D1";
+          return "\u63D0\u4EA4\u7ED3\u679C\u672A\u77E5\uFF0C\u8BF7\u5728 App \u68C0\u67E5\u4EFB\u52A1\uFF0C\u672A\u81EA\u52A8\u91CD\u53D1\u6216\u4E0B\u8F7D";
         case "BRIDGE_API_UNAVAILABLE":
           return "\u8BF7\u542F\u7528\u6CB9\u7334\u811A\u672C\u53CA GM \u8BF7\u6C42\u6743\u9650";
         default:
@@ -2406,6 +5085,7 @@
       }
     }
     download(uri) {
+      if (/^(content|file):/i.test(uri)) return false;
       const anchor = document.createElement("a");
       anchor.href = uri;
       anchor.download = "PDF-Blitzkrieg.pdf";
@@ -2413,8 +5093,11 @@
       document.documentElement.append(anchor);
       anchor.click();
       anchor.remove();
+      return true;
     }
   };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", install, { once: true });
-  else install();
+  if (typeof globalThis !== "undefined" && !globalThis.__PDF_BLITZKRIEG_NO_AUTOINSTALL && typeof window !== "undefined" && typeof document !== "undefined" && window.top === window.self) {
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", install, { once: true });
+    else install();
+  }
 })();
