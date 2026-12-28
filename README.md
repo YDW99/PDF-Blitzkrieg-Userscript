@@ -1,50 +1,64 @@
 # PDF Blitzkrieg Extractor
 
-PDF Blitzkrieg Extractor **v0.3.14** 油猴脚本的公开安装分发仓库。本公开仓只发布油猴脚本和安装说明，不含私有源码、APK、验收记录、构建缓存或任何令牌。配套 App 版本为 **v0.3.14（versionCode 23）**。
+PDF Blitzkrieg Extractor **v0.3.34** 油猴脚本的公开安装分发仓库。本公开仓只发布油猴脚本和安装说明，不含私有源码、APK、验收记录、构建缓存或任何令牌。配套 App 版本为 **v0.3.34（versionCode 43）**。
 
 ## 在 X 浏览器中安装
 
-**App 和脚本必须同时更新到 v0.3.14**（v0.3.7 起 Bridge 校验脚本版本，混用会告警或被拒绝）。
+**App 和脚本必须同时更新到 v0.3.34**（v0.3.7 起 Bridge 校验脚本版本，混用会告警或被拒绝）。
 
-1. 先备份 App 中需要保留的数据与设置。v0.3.14 debug APK 的签名证书与 v0.3.5 及更早版本不同（见下节），如旧装版本不是 v0.3.6–v0.3.13，需先卸载旧 debug 版 App 再安装 v0.3.14；已装 v0.3.6–v0.3.13 可直接覆盖安装。
+1. 先备份 App 中需要保留的数据与设置。v0.3.34 debug APK 的签名证书与 v0.3.5 及更早版本不同（见下节），如旧装版本不是 v0.3.6–v0.3.33，需先卸载旧 debug 版 App 再安装 v0.3.34；已装 v0.3.6–v0.3.33 可直接覆盖安装。
 2. 在 X 浏览器中确认已启用油猴脚本扩展；如果此前以“普通用户脚本”方式添加过旧版 PDF Blitzkrieg Extractor，请先移除旧版或在脚本管理器中替换为下面的固定版本。
 3. 在 X 浏览器地址栏打开下面的 **jsDelivr 固定提交安装地址（优先）**：
 
-   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@fbeaa5b78c2f552f7247dcf2f4f892d319dcc9e5/Blitzkrieg-Extractor.user.js
+   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@be647ac3759ca1afcada1d49a93443e946bd4e2e/Blitzkrieg-Extractor.user.js
 
-4. 当浏览器提示“发现油猴脚本”时选择安装或更新；随后进入脚本管理器，确认 **PDF Blitzkrieg Extractor** 已启用且版本为 **0.3.14**。
+4. 当浏览器提示“发现油猴脚本”时选择安装或更新；随后进入脚本管理器，确认 **PDF Blitzkrieg Extractor** 已启用且版本为 **0.3.34**。
 5. 如果 jsDelivr 在当前网络不可用，可改用下面的 **GitHub Raw 固定提交备用地址**：
 
-   https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/fbeaa5b78c2f552f7247dcf2f4f892d319dcc9e5/Blitzkrieg-Extractor.user.js
+   https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/be647ac3759ca1afcada1d49a93443e946bd4e2e/Blitzkrieg-Extractor.user.js
 
    两个地址都固定到同一个已逐字节核验的脚本提交，不使用浮动分支地址，以免 CDN 缓存返回旧版。
 6. 打开 PDF Blitzkrieg App，在浏览器中刷新目标网页并点击“生成 PDF”。首次连接如提示令牌不匹配，可在油猴菜单“设置本地桥令牌”中粘贴 App 内显示的令牌。APK 不在本公开仓分发。
 
+
+
 ## App 版本与 debug 签名（不可覆盖安装）
 
-本次 v0.3.14 debug APK 的调试证书 SHA-256 为：
+本次 v0.3.34 debug APK 的调试证书 SHA-256 为：
 
 `f4454d9cb1ae07bb6655613a252ddb868bebfb280f12895c5fc44160c58892ba`
 
-该证书自 v0.3.6 起沿用至 v0.3.14；v0.3.5 及更早版本（含 v0.3.0 的 `99d340db…`）证书不同。**从 v0.3.5 或更早版本升级必须先备份并卸载旧 debug 版，不能直接覆盖安装。** 卸载会清除该 App 的本地数据，请先确认备份完成。
+该证书自 v0.3.6 起沿用至 v0.3.34；v0.3.5 及更早版本（含 v0.3.0 的 `99d340db…`）证书不同。**从 v0.3.5 或更早版本升级必须先备份并卸载旧 debug 版，不能直接覆盖安装。** 卸载会清除该 App 的本地数据，请先确认备份完成。
 
 使用 adb 的示例（将 `<包名>` 替换为实际应用包名，并确认本地 APK 来源可信）：
 
 ```sh
 adb uninstall <包名>
-adb install /path/to/PDF-Blitzkrieg-v0.3.14-调试版.apk
+adb install /path/to/PDF-Blitzkrieg-v0.3.34-debug.apk
 ```
 
-## v0.3.6–v0.3.14 主要修复
+## 版本修复摘要
 
-- **v0.3.14**：伪元素 iconfont 图标栅格化（修复携程顶部搜索放大镜、左侧 16 个导航图标、手机/无障碍/敬老图标、下拉箭头共 24 个图标缺失）；Android 端逐字形按真实 advance 精确定位，消除小字号相邻文本 run 的字形重叠（`12-26去12-28回`、`2161人出游`、`1.1折`、页脚 ICP 文案）。
-- **v0.3.13**：`box-shadow` 近似渲染恢复透明底卡片淡阴影轮廓；控件文字支持 `text-indent`。
-- **v0.3.12**：输出 `input` value/placeholder、`textarea`、`select` 等原生表单控件文字。
-- **v0.3.11**：按 CSS 绘制层级 hoist，修复预订面板占位 label 被白色 input 背景覆盖。
-- **v0.3.10 / v0.3.9**：修复携程等站点的横向截断、内部滚动壳折叠成 1 页、离屏轮播图覆盖、高度虚高与横向重排。
-- **v0.3.8**：重建打包字体，修复 `MiniMax's`/`Infinite`/`Effective` 等在 Android Minikin/HarfBuzz 下的复制编码错误；修复 `mask` 渐隐与尾页吸收。
-- **v0.3.7**：契约 `meta.scriptVersion`、按钮版本显示与 Bridge 版本校验告警。
-- **v0.3.6**：首轮 MiniMax 样本的文字编码、引号/连字、mask、尾页修复。
+### v0.3.21–v0.3.34（本轮新增，纯脚本修复）
+
+- **v0.3.34**：保留小型定位轮播项内被裁切的可见 `aria-hidden` 文本（搜狐天气/公告不再缺失）；跳过与正文完全重复的顶部 fixed 悬浮克隆栏。
+- **v0.3.33**：清洗链接 `description` 中的控制字符（含 CR `\r`），与 Android 端校验对齐，修复 `Invalid structured link` 报错。
+- **v0.3.32**：固定高度内部滚动组件不再被展开为整页滚动壳；flex 容器裸文本计入布局并应用 relative 偏移（修复图标压字）。
+- **v0.3.31**：无文字图标按钮单行垂直居中；绝对定位纯色伪元素计入 margin 与底部锚定（页眉汉堡横杠间距）。
+- **v0.3.30**：元素自身 `overflow:hidden` 只裁剪后代，不再裁剪自身 border/background（激活标签下划线恢复）。
+- **v0.3.29**：分页前瞻模拟；原子卡片/短卡在无干净边界时宁可留白也不切穿棋盘。
+- **v0.3.28**：链接型页脚整块识别；末页/弹性页允许超理想高度 ≤14% 并整页等比缩放；行盒安全边距扩 2px。
+- **v0.3.27**：动态行与“更多”链接簇整块保留；大方形棋盘卡片升级原子块 + 有限弹性页。
+- **v0.3.26**：纯色 absolute/fixed 伪元素盒按矢量矩形记录；页脚整块保留。
+- **v0.3.25**：恢复隐藏页眉时停用过场动画（`transition:none`），页眉正确回到视口。
+- **v0.3.24**：动态条目整块保留；卡片软保护（高卡允许内部切页）；隐藏页眉临时恢复。
+- **v0.3.23**：棋盘背景图按 `fit:cover` 图像记录；行文本几何去首尾空白；行内平台图标按字形宽度贴行首/行尾。
+- **v0.3.22**：检测全局 `aria-hidden` 陷阱（≥85% 可见文字落在真实渲染的大尺寸 `aria-hidden` 容器时忽略过滤并告警）。
+- **v0.3.21**：空片合并守卫；水合门禁（8s 预算、占位符告警）；图标字体按私用区字体族自取并用探针画布验证。
+
+### v0.3.6–v0.3.20（既有历史）
+
+- **v0.3.20**：书签/滚动动画/固定层等修复；**v0.3.19**：视频黑块、QR 横幅、内联 SVG、轮播/手风琴箭头、跨页切断、省略号等 8 项；**v0.3.18**：绘制顺序；**v0.3.17**：文本步进整数量化/挤字、删除线、链接热区；**v0.3.16**：结构化逐字步进与删除线/下划线原生绘制；**v0.3.15**：跨页切块/shear 守卫/绘制边界；**v0.3.14**：伪元素 iconfont 栅格化与逐字形精确定位；**v0.3.13**：`box-shadow` 近似；**v0.3.12**：原生表单控件文字；**v0.3.11**：CSS 绘制层级 hoist；**v0.3.10/0.3.9**：横向截断/内部滚动壳/离屏轮播；**v0.3.8**：打包字体重建；**v0.3.7**：契约 `scriptVersion` 与 Bridge 版本校验；**v0.3.6**：首轮文字编码/引号/连字/mask/尾页修复。
 
 ## 三种布局模式与打印选项
 
@@ -65,28 +79,35 @@ adb install /path/to/PDF-Blitzkrieg-v0.3.14-调试版.apk
 - **边距**：默认（四边各 48 pt）、无（0 pt）或自定义 `top,right,bottom,left`（每项 0–144 pt）；
 - **最终物理页范围**：默认 `all`（全部页），也可输入如 `1-3,5` 的页码与区间组合，作用于最终生成的物理 PDF 页面。
 
+## 许可证、商标与贡献
+
+- 本脚本源码与发布产物以 **Mozilla Public License 2.0（MPL-2.0）** 发布，完整文本见仓库根目录 [`LICENSE`](LICENSE)。
+- 主仓库（源码、文档、验收与合规文件）：https://github.com/YDW99/PDF-Blitzkrieg 。文档采用 **CC-BY-4.0**，依赖清单见主仓库 `NOTICE`。
+- “PDF Blitzkrieg” 名称与 Logo 为保留商标；MPL-2.0 不授予商标许可。修改版分发请使用不同名称（预留备用名 “PDF Blitz”），细则见主仓库 `TRADEMARK.md`。
+- 漏洞与隐私问题请私下联系维护者，不要在公开 issue 中附带个人数据或浏览数据。
+
 ## 连接、权限与隐私边界
 
 - 本地桥只绑定并连接 **`127.0.0.1`**（脚本探测本机 47500–47510 端口），令牌由 App 侧使用**常量时间比较**校验；脚本不把令牌写入页面可见的 `localStorage`。
 - App **不会根据 `sourceUrl` 重新抓取网页**；DOM、CSS、图片和会话状态由浏览器侧提供给本地桥。
 - 桥请求**不记录正文**，**零遥测**。请求正文上限 **50 MiB**，单张图片上限 **5 MiB**。
 - 脚本声明 `@connect *`，用于读取当前网页引用的**跨域图片**，授权范围较宽。请只安装来自你信任来源的脚本。
-- **GM 新旧 API 与回退限制**：脚本优先使用直接提供的旧版 `GM_xmlhttpRequest` 词法绑定，也兼容现代 `GM.xmlHttpRequest`；存储优先使用 `GM_getValue`／`GM_setValue`。没有 GM 存储时回退到**会话内存**，刷新或重开页面后内存设置与令牌可能丢失；没有 GM 网络 API 时尝试标准 **`fetch`**，但 `fetch` 回退受浏览器 CORS、HTTPS 混合内容和私有网络访问（Private Network Access）策略限制，不能保证在所有 X 浏览器版本中连上本地桥。若提示无法连接或请求权限不足，请确认脚本已启用、App 已打开且 App 与脚本均为 v0.3.14。
+- **GM 新旧 API 与回退限制**：脚本优先使用直接提供的旧版 `GM_xmlhttpRequest` 词法绑定，也兼容现代 `GM.xmlHttpRequest`；存储优先使用 `GM_getValue`／`GM_setValue`。没有 GM 存储时回退到**会话内存**，刷新或重开页面后内存设置与令牌可能丢失；没有 GM 网络 API 时尝试标准 **`fetch`**，但 `fetch` 回退受浏览器 CORS、HTTPS 混合内容和私有网络访问（Private Network Access）策略限制，不能保证在所有 X 浏览器版本中连上本地桥。若提示无法连接或请求权限不足，请确认脚本已启用、App 已打开且 App 与脚本均为 v0.3.34。
 
 ## 文件校验
 
-- 版本：`0.3.14`
-- 配套 App：`v0.3.14`／`versionCode 23`
-- 文件大小：`232,346` 字节
-- SHA-256：`2faa3aecd49a3107750f54fbebe2466456f43dba38a6030dc3986af3301f0a66`
-- Git blob：`f31e17feb1bba72070707d33ac9bc8f6808759d8`
-- 固定脚本提交：`fbeaa5b78c2f552f7247dcf2f4f892d319dcc9e5`
+- 版本：`0.3.34`
+- 配套 App：`v0.3.34`／`versionCode 43`
+- 文件大小：`328,530` 字节
+- SHA-256：`2f367e10635b9a92ca14b82d6cb127448b67e6c559399b870944b3c7ca6a8858`
+- Git blob：`92b54ea4c4dc5955b68cd71f813a926402089b95`
+- 固定脚本提交：`be647ac3759ca1afcada1d49a93443e946bd4e2e`
 
 以上值已通过 **GitHub 固定提交 `get_file_contents` 回读**（blob 与大小一致），以及 **jsDelivr 与 GitHub Raw 固定提交地址下载**（大小、SHA-256 与本地逐字节比对一致）核验。后续 README 提交不会改变该固定脚本提交的内容寻址。
 
 ## 验证边界
 
-- 本版脚本已通过类型检查与 **26 项回归（26/26）**；桌面 Headless Chromium 146 实抓 `https://www.ctrip.com/`（955×768）验证抓取到 24 个 `img://pseudo-icon-*` 图标资源，契约 2 页 / 布局 955×1408 / 401 个文本元素，与 v0.3.13 一致、image 85→109（+24 图标）；MiniMax（668×768）回归 4 页 / 668×765，与 v0.3.13 一致。
-- 配套 APK 已通过 `:app:assembleDebug` 构建、`apksigner` 验签、`aapt2` 包信息检查、内嵌脚本与交付脚本逐字节一致检查。
-- **未执行 / 未验证**：本环境无 Android 真机/模拟器，v0.3.14 Android 端逐字形定位改动只通过编译、未在 Android Skia 上实渲染；真实 X 浏览器安装与运行、真实 Tampermonkey 环境、真机 v0.3.14 PDF 生成、真实 PDF 阅读器中的文本选择与链接导航，以及与 Android Edge（或系统打印）的同条件性能对比均**未执行**。**不声称性能超越系统打印。**
-- 已知限制：走 `complex` 背景降级路径的容器内部伪元素图标可能未单独抓取；复杂脚本/emoji 仍整段绘制，理论上有同类字形挤压风险。请勿在含敏感凭据的 URL 页面或不可信页面上忽视链接目标检查。
+- 本版脚本已通过类型检查与 **234 项回归（234/234）**；包含 `v0321-fixes.test.mjs` … `v0334-fixes.test.mjs` 新增断言。
+- 配套 APK 已通过 `assembleDebug` 构建、`apksigner` 验签、`aapt2` 包信息检查、内嵌脚本与交付脚本逐字节一致检查。
+- **未执行 / 未验证**：Kotlin JVM 单测自 v0.3.17 起未重跑（v0.3.16 基线 96/99，含 2 个预存失败）；Android instrumentation、真实 X 浏览器/Tampermonkey 安装与运行、真实 PDF 阅读器文本选择与链接导航、与 Android Edge（或系统打印）同条件性能对比均**未执行**。**不声称性能超越系统打印。**
+- 已知限制：复杂脚本/emoji 仍整段绘制，理论上有字形挤压风险；跨域字体/图片、登录墙、无限滚动与浏览器安全策略仍可能造成局部差异。请勿在含敏感凭据的 URL 页面或不可信页面上忽视链接目标检查。
