@@ -13,7 +13,10 @@
 // @connect      127.0.0.1
 // @connect      *
 // @run-at       document-idle
+// @license      MPL-2.0
 // ==/UserScript==
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 YDW99
 
 "use strict";
 (() => {
