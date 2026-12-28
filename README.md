@@ -1,6 +1,6 @@
 # PDF Blitzkrieg Extractor
 
-PDF Blitzkrieg Extractor **v0.3.34** 油猴脚本的公开安装分发仓库。本公开仓只发布油猴脚本和安装说明，不含私有源码、APK、验收记录、构建缓存或任何令牌。配套 App 版本为 **v0.3.34（versionCode 43）**。
+PDF Blitzkrieg Extractor **v0.3.34** 油猴脚本的公开安装分发仓库。本仓只发布油猴脚本和安装说明，不含主仓库源码、APK、验收记录、构建缓存或任何令牌。配套 App 版本为 **v0.3.34（versionCode 43）**。
 
 ## 在 X 浏览器中安装
 
@@ -79,11 +79,10 @@ adb install /path/to/PDF-Blitzkrieg-v0.3.34-debug.apk
 - **边距**：默认（四边各 48 pt）、无（0 pt）或自定义 `top,right,bottom,left`（每项 0–144 pt）；
 - **最终物理页范围**：默认 `all`（全部页），也可输入如 `1-3,5` 的页码与区间组合，作用于最终生成的物理 PDF 页面。
 
-## 许可证、商标与贡献
+## 许可证与贡献
 
 - 本脚本源码与发布产物以 **Mozilla Public License 2.0（MPL-2.0）** 发布，完整文本见仓库根目录 [`LICENSE`](LICENSE)。
 - 主仓库（源码、文档、验收与合规文件）：https://github.com/YDW99/PDF-Blitzkrieg 。文档采用 **CC-BY-4.0**，依赖清单见主仓库 `NOTICE`。
-- “PDF Blitzkrieg” 名称与 Logo 为保留商标；MPL-2.0 不授予商标许可。修改版分发请使用不同名称（预留备用名 “PDF Blitz”），细则见主仓库 `TRADEMARK.md`。
 - 漏洞与隐私问题请私下联系维护者，不要在公开 issue 中附带个人数据或浏览数据。
 
 ## 连接、权限与隐私边界
