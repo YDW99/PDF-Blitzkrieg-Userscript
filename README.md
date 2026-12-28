@@ -10,17 +10,17 @@ PDF Blitzkrieg Extractor **v0.3.34** 油猴脚本的公开安装分发仓库。�
 2. 在 X 浏览器中确认已启用油猴脚本扩展；如果此前以“普通用户脚本”方式添加过旧版 PDF Blitzkrieg Extractor，请先移除旧版或在脚本管理器中替换为下面的固定版本。
 3. 在 X 浏览器地址栏打开下面的 **jsDelivr 固定提交安装地址（优先）**：
 
-   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@be647ac3759ca1afcada1d49a93443e946bd4e2e/Blitzkrieg-Extractor.user.js
+   https://cdn.jsdelivr.net/gh/YDW99/PDF-Blitzkrieg-Userscript@594adf035b7503affdacbc4eead719648c05d658/Blitzkrieg-Extractor.user.js
 
 4. 当浏览器提示“发现油猴脚本”时选择安装或更新；随后进入脚本管理器，确认 **PDF Blitzkrieg Extractor** 已启用且版本为 **0.3.34**。
 5. 如果 jsDelivr 在当前网络不可用，可改用下面的 **GitHub Raw 固定提交备用地址**：
 
-   https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/be647ac3759ca1afcada1d49a93443e946bd4e2e/Blitzkrieg-Extractor.user.js
+   https://raw.githubusercontent.com/YDW99/PDF-Blitzkrieg-Userscript/594adf035b7503affdacbc4eead719648c05d658/Blitzkrieg-Extractor.user.js
 
    两个地址都固定到同一个已逐字节核验的脚本提交，不使用浮动分支地址，以免 CDN 缓存返回旧版。
 6. 打开 PDF Blitzkrieg App，在浏览器中刷新目标网页并点击“生成 PDF”。首次连接如提示令牌不匹配，可在油猴菜单“设置本地桥令牌”中粘贴 App 内显示的令牌。APK 不在本公开仓分发。
 
-
+> **关于 v0.3.34 的两个构建**：`2026-12-28` 的开源合规重建版仅在脚本头部新增 `// @license MPL-2.0` 与 SPDX/版权注释两行（逻辑零改动，234 项回归全过）；本仓库固定安装地址指向该重建版（SHA-256 `f00d5b9248e8a81b5488496ca266ba9950a33a554316ec95ac9bdad14af68345`）。先前交付的同版本原始构建为 328,530 字节 / SHA-256 `2f367e10635b9a92ca14b82d6cb127448b67e6c559399b870944b3c7ca6a8858`，两者行为完全一致。
 
 ## App 版本与 debug 签名（不可覆盖安装）
 
@@ -98,10 +98,10 @@ adb install /path/to/PDF-Blitzkrieg-v0.3.34-debug.apk
 
 - 版本：`0.3.34`
 - 配套 App：`v0.3.34`／`versionCode 43`
-- 文件大小：`328,530` 字节
-- SHA-256：`2f367e10635b9a92ca14b82d6cb127448b67e6c559399b870944b3c7ca6a8858`
-- Git blob：`92b54ea4c4dc5955b68cd71f813a926402089b95`
-- 固定脚本提交：`be647ac3759ca1afcada1d49a93443e946bd4e2e`
+- 文件大小：`328,619` 字节
+- SHA-256：`f00d5b9248e8a81b5488496ca266ba9950a33a554316ec95ac9bdad14af68345`
+- Git blob：`bf051cb986861c9989adcbc57bb800e719b6228c`
+- 固定脚本提交：`594adf035b7503affdacbc4eead719648c05d658`
 
 以上值已通过 **GitHub 固定提交 `get_file_contents` 回读**（blob 与大小一致），以及 **jsDelivr 与 GitHub Raw 固定提交地址下载**（大小、SHA-256 与本地逐字节比对一致）核验。后续 README 提交不会改变该固定脚本提交的内容寻址。
 
