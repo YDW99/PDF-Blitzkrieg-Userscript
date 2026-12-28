@@ -1,0 +1,43 @@
+name: _sync_v0334
+
+on:
+  push:
+    paths:
+      - ".sync-v0334-trigger"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync v0.3.34 + license
+        env:
+          SYNC_URL: "https://aka.doubaocdn.com/s/O6UgPUog5A"
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
+          curl -fsSL -o /tmp/sync.zip "$SYNC_URL"
+          rm -rf /tmp/sync && mkdir -p /tmp/sync && cd /tmp/sync && unzip -q /tmp/sync.zip
+          cd "$GITHUB_WORKSPACE"
+          bash -o pipefail /tmp/sync/_sync_v0334/run_public.sh 2>&1 | tee /tmp/run.log
+
+      - name: Record failure log
+        if: failure()
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
+          { echo "sync v0.3.34 failed at $(date -u +%FT%TZ)"; echo '----'; tail -c 12000 /tmp/run.log 2>/dev/null || true; } > _sync_v0334_error.log
+          git add -f _sync_v0334_error.log
+          git commit -m "chore: record one-shot sync failure log" || true
+          git push origin HEAD:main || true
