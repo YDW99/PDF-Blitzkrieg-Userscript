@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.3.34
+// @version      0.4.0-rc.1
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @noframes
@@ -229,7 +229,7 @@
   async function healthy(port) {
     try {
       const result = await jsonRequest(port, "GET", "/v1/health", "", void 0, 700);
-      return result.status === 200 && result.body.ok === true && Array.isArray(result.body.contractVersions) && result.body.contractVersions.includes(1) && result.body.contractVersions.includes(2) && result.body.contractVersions.includes(3);
+      return result.status === 200 && result.body.ok === true && Array.isArray(result.body.contractVersions) && result.body.contractVersions.includes(4);
     } catch (e) {
       return false;
     }
@@ -322,6 +322,128 @@
       if (w === 1 && h === 1) return true;
     }
     return false;
+  }
+
+  // src/contract-v4.ts
+  function safeSourceUrl(value) {
+    try {
+      const u = new URL(value || "");
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      if (!u.hostname || u.username || u.password || u.href.length > 8192) return "";
+      if (/[\u0000-\u0020\u007F]/.test(u.href)) return "";
+      return u.href;
+    } catch (e) {
+      return "";
+    }
+  }
+  var DEFAULT_H_CAP = 2e4;
+  var DEFAULT_P_CAP = 200;
+  var MAX_PAGE_PT = 13999.5;
+  function cleanSingleLine(value, maxLen = 500, fallback = "unspecified") {
+    const cleaned = String(value || "").replace(/[\u0000-\u001F\u007F\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    const result = (cleaned || fallback).slice(0, maxLen).trim();
+    return result || fallback;
+  }
+  function buildDefaultEnvelope(partial = {}) {
+    const strategy = partial.strategy === "viewport-sequence" ? "viewport-sequence" : "document";
+    return {
+      strategy,
+      interactionState: partial.interactionState === "expand-all" ? "expand-all" : "visible",
+      colorSpace: "srgb",
+      scrollLazyLoad: partial.scrollLazyLoad !== void 0 ? partial.scrollLazyLoad : true,
+      lazyReturnToTop: partial.lazyReturnToTop !== void 0 ? partial.lazyReturnToTop : true,
+      animationFreeze: partial.animationFreeze !== void 0 ? partial.animationFreeze : true,
+      stickyMode: partial.stickyMode || (strategy === "document" ? "in-flow" : "viewport"),
+      fixedMode: partial.fixedMode || (strategy === "document" ? "once-ledger" : "per-viewport"),
+      hCap: Number.isFinite(partial.hCap) && partial.hCap >= 64 ? partial.hCap : DEFAULT_H_CAP,
+      pCap: Number.isFinite(partial.pCap) ? Math.max(1, Math.min(DEFAULT_P_CAP, Math.floor(partial.pCap))) : DEFAULT_P_CAP,
+      finalHeightPx: Number.isFinite(partial.finalHeightPx) && partial.finalHeightPx >= 0 ? partial.finalHeightPx : 0,
+      coverageRatio: Number.isFinite(partial.coverageRatio) ? Math.max(0, Math.min(1, partial.coverageRatio)) : 1,
+      stopReason: partial.stopReason || "complete",
+      frozen: partial.frozen !== void 0 ? partial.frozen : true,
+      snapshotId: partial.snapshotId && /^[A-Za-z0-9_-]{1,128}$/.test(partial.snapshotId) ? partial.snapshotId : "default"
+    };
+  }
+  function fingerprintText(input) {
+    const seeds = [2166136261, 2654435769, 2246822507, 3266489909];
+    let hex = "";
+    for (let s = 0; s < seeds.length; s++) {
+      let hash = seeds[s] >>> 0;
+      for (let i = 0; i < input.length; i++) {
+        hash ^= input.charCodeAt(i) & 65535;
+        hash = Math.imul(hash, 16777619) >>> 0;
+      }
+      hex += ("00000000" + hash.toString(16)).slice(-8);
+    }
+    return hex;
+  }
+  function canonicalJson(value) {
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+    const obj = value;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== void 0).sort();
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") + "}";
+  }
+  function computeContentFingerprint(contract) {
+    return fingerprintText(canonicalJson({
+      pages: contract.pages || [],
+      resources: contract.resources || {},
+      losses: contract.losses || []
+    }));
+  }
+  var LOSS_CODE_RE = /^[A-Z][A-Z0-9_]{2,63}$/;
+  var MECHANISM_RE = /^M([0-9]|1[0-3])$/;
+  function makeLoss(entry) {
+    if (!LOSS_CODE_RE.test(entry.code) || !MECHANISM_RE.test(entry.mechanism)) return null;
+    const count = Math.floor(Number(entry.count));
+    if (!Number.isFinite(count) || count < 1) return null;
+    const out = {
+      code: entry.code,
+      count: Math.min(1e7, count),
+      mechanism: entry.mechanism,
+      reason: cleanSingleLine(entry.reason, 500),
+      severity: entry.severity || "warn"
+    };
+    if (entry.bbox) {
+      const b = entry.bbox;
+      if ([b.x, b.y, b.width, b.height].every(Number.isFinite) && b.width > 0 && b.height > 0) {
+        out.bbox = { x: Math.round(b.x * 1e3) / 1e3, y: Math.round(b.y * 1e3) / 1e3, width: Math.max(0.5, Math.round(b.width * 1e3) / 1e3), height: Math.max(0.5, Math.round(b.height * 1e3) / 1e3) };
+      }
+    } else {
+      out.bbox = null;
+    }
+    if (entry.category) out.category = entry.category;
+    if (entry.sliceIndex !== void 0 && entry.sliceIndex !== null && entry.sliceIndex >= 0) out.sliceIndex = Math.floor(entry.sliceIndex);
+    return out;
+  }
+  function finalizeLosses(entries, maxEntries = 1e4) {
+    const valid = [];
+    for (const item of entries) {
+      if (!item) continue;
+      const clean = makeLoss(item);
+      if (clean) valid.push(clean);
+    }
+    if (valid.length <= maxEntries) return valid;
+    const kept = valid.slice(0, maxEntries - 1);
+    const rest = valid.slice(maxEntries - 1);
+    const overflowCount = rest.reduce((sum, item) => sum + item.count, 0);
+    kept.push({
+      code: "PAGE_BUDGET_REACHED",
+      count: Math.max(1, overflowCount),
+      bbox: null,
+      mechanism: "M5",
+      reason: cleanSingleLine(`Loss ledger capped at ${maxEntries} entries; ${rest.length} distinct entries aggregated (${overflowCount} items)`),
+      severity: "warn"
+    });
+    return kept;
+  }
+  function applyCssTextTransform(text, transform) {
+    if (transform === "uppercase") return text.toUpperCase();
+    if (transform === "lowercase") return text.toLowerCase();
+    if (transform === "capitalize") {
+      return text.replace(/(^|\s)(\S)/g, (_m, space, ch) => space + ch.toUpperCase());
+    }
+    return text;
   }
 
   // src/extractor.ts
@@ -805,13 +927,52 @@
       warnings.push(`\u6B63\u6587\u8D85\u957F\u5DF2\u622A\u65AD\uFF1A\u539F\u751F\u9875\u6570/\u5757\u6570\u4E0A\u9650\u5185\u4FDD\u7559\u524D ${retained} \u4E2A\u5185\u5BB9\u5757\uFF08\u539F\u63D0\u53D6 ${emitted} \u5757\uFF09`);
     }
     const title = ((_b = (_a2 = root.querySelector("h1")) == null ? void 0 : _a2.textContent) == null ? void 0 : _b.trim()) || document2.title.trim() || "Untitled";
+    const truncated = retained < emitted || droppedByBudget > 0;
+    const losses = [];
+    if (truncated) {
+      losses.push({
+        code: "CONTENT_TRUNCATED",
+        count: Math.max(1, droppedByBudget + Math.max(0, emitted - blocks.length)),
+        bbox: null,
+        mechanism: "M5",
+        reason: `Article reflow truncated by native block budget: retained ${retained}/${emitted} blocks`,
+        severity: "warn"
+      });
+    }
+    const safeUrl = safeSourceUrl(sourceUrl);
+    if (sourceUrl && !safeUrl) warnings.push("\u6765\u6E90 URL \u4E0D\u662F\u53EF\u5B89\u5168\u5BFC\u51FA\u7684 http(s) \u5730\u5740\uFF0C\u5DF2\u5728\u5951\u7EA6 meta.sourceUrl \u4E2D\u7701\u7565\uFF08\u4EC5\u4FDD\u7559\u5728\u672C\u5730\u9875\u9762\u4E0A\u4E0B\u6587\uFF09");
     return {
       contract: {
         contract: "pdf-blitzkrieg/page-content",
-        version: 1,
-        meta: { title: title.slice(0, 300), sourceUrl, createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "article" },
+        version: 4,
+        meta: {
+          title: title.slice(0, 300),
+          sourceUrl: safeUrl,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          layout: "article",
+          captureMode: "article",
+          coverageClass: "U_sem",
+          envelope: buildDefaultEnvelope({
+            interactionState: "visible",
+            finalHeightPx: 0,
+            coverageRatio: emitted > 0 ? Math.min(1, retained / emitted) : 1,
+            stopReason: truncated ? "budget" : "complete",
+            snapshotId: `article-${Math.min(retained, 99999999)}-${truncated ? 1 : 0}`
+          })
+        },
         pages: pages.length ? pages : [{ blocks: [] }],
-        resources: {}
+        resources: {},
+        losses: finalizeLosses(losses),
+        attestation: {
+          status: losses.length ? "PARTIAL" : "NOT_RUN",
+          scope: "contract-geometry",
+          referenceRasterizer: "",
+          dpi: 0,
+          mad: null,
+          deltaGt8Ratio: null,
+          blankFallbacksAccepted: 0,
+          notes: ["Article reflow mode intentionally re-flows DOM text/headings/tables/images and does not claim source layout pixels."]
+        }
       },
       images,
       warnings
@@ -3099,13 +3260,54 @@
       }
     }
     if (!nonBlank && (document2.body.textContent || "").trim()) throw new Error("VISUAL_RENDER_FAILED");
+    const lastSlice = plan.slices[plan.slices.length - 1];
+    const capturedHeight = lastSlice ? Math.min(height, lastSlice.top + lastSlice.height) : 0;
+    const losses = [];
+    if (plan.truncated) {
+      losses.push({ code: "CONTENT_TRUNCATED", count: 1, bbox: null, mechanism: "M5", reason: "Legacy visual-clone slice plan reached page limit" });
+    }
     return {
       contract: {
         contract: "pdf-blitzkrieg/page-content",
-        version: 1,
-        meta: { title: document2.title.trim().slice(0, 300) || "Untitled", sourceUrl: ((_c = document2.location) == null ? void 0 : _c.href) || "", createdAt: (/* @__PURE__ */ new Date()).toISOString(), layout: "visual" },
+        version: 4,
+        meta: __spreadValues({
+          title: document2.title.trim().slice(0, 300) || "Untitled",
+          sourceUrl: safeSourceUrl(((_c = document2.location) == null ? void 0 : _c.href) || document2.baseURI || ""),
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          layout: "visual",
+          captureMode: "visual-clone",
+          coverageClass: "U_cur",
+          envelope: {
+            strategy: options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document",
+            interactionState: options.interactionState === "expand-all" ? "expand-all" : "visible",
+            colorSpace: "srgb",
+            scrollLazyLoad: true,
+            lazyReturnToTop: true,
+            animationFreeze: true,
+            stickyMode: options.envelopeStrategy === "viewport-sequence" ? "viewport" : "in-flow",
+            fixedMode: options.envelopeStrategy === "viewport-sequence" ? "per-viewport" : "once-ledger",
+            hCap: options.hCap && options.hCap >= 64 ? options.hCap : 2e4,
+            pCap: options.maxPages && options.maxPages > 0 ? Math.min(200, Math.floor(options.maxPages)) : 200,
+            finalHeightPx: capturedHeight,
+            coverageRatio: height > 0 ? Math.min(1, capturedHeight / height) : 1,
+            stopReason: plan.truncated ? "p-cap" : "complete",
+            frozen: true,
+            snapshotId: `clone-${Math.round(width)}-${Math.round(capturedHeight)}-${plan.slices.length}`
+          }
+        }, options.riskRecord ? { risk: options.riskRecord } : {}),
         pages,
-        resources
+        resources,
+        losses,
+        attestation: {
+          status: losses.length ? "PARTIAL" : "NOT_RUN",
+          scope: "contract-geometry",
+          referenceRasterizer: "",
+          dpi: 0,
+          mad: null,
+          deltaGt8Ratio: null,
+          blankFallbacksAccepted: 0,
+          notes: ["SVG/foreignObject visual-clone is NOT a trusted raster surface and is never labelled U_ref."]
+        }
       },
       images: [],
       warnings
@@ -3719,6 +3921,21 @@ ${JSON.stringify(items)}`;
     const destinationTargets = /* @__PURE__ */ new Map();
     let skipped = 0;
     let truncated = false;
+    const skippedItems = [];
+    const noteSkip = (reason, anchorEl) => {
+      skipped++;
+      if (skippedItems.length >= 2e3) return;
+      try {
+        const b = anchorEl.getBoundingClientRect();
+        const rawLeft = b.left + view.scrollX, rawTop = b.top + view.scrollY;
+        const left = Math.max(0, Math.min(Math.max(0, sourceWidth - 1), rawLeft));
+        const top = Math.max(0, rawTop);
+        const w = Math.min(Math.max(1, sourceWidth - left), Math.max(1, b.width || 1));
+        skippedItems.push({ bbox: { x: rounded2(left), y: rounded2(top), width: rounded2(w), height: Math.max(1, rounded2(b.height || 1)) }, reason });
+      } catch (e) {
+        skippedItems.push({ bbox: { x: 0, y: 0, width: 1, height: 1 }, reason });
+      }
+    };
     let fragments = 0;
     const documentUrl = new URL(((_a = document2.location) == null ? void 0 : _a.href) || document2.baseURI);
     const anchors = Array.from(document2.querySelectorAll("a[href]"));
@@ -3726,13 +3943,13 @@ ${JSON.stringify(items)}`;
       checkpoint2(options);
       const anchor = item;
       if ((_b = options.omitElements) == null ? void 0 : _b.has(anchor)) {
-        skipped++;
+        noteSkip("anchor omitted with overlapping fixed overlay", anchor);
         continue;
       }
       if (!visibleTextParent(anchor, view, { ignoreAriaHidden: options.ignoreAriaHidden })) continue;
       const anchorStyle = view.getComputedStyle(anchor);
       if (anchorStyle.pointerEvents === "none" || anchor.getAttribute("aria-disabled") === "true") {
-        skipped++;
+        noteSkip("anchor pointer-events disabled or aria-disabled", anchor);
         continue;
       }
       if (links.length >= MAX_STRUCTURED_LINKS || fragments >= MAX_STRUCTURED_FRAGMENTS) {
@@ -3742,7 +3959,7 @@ ${JSON.stringify(items)}`;
       try {
         const raw = ((_c = anchor.getAttribute("href")) == null ? void 0 : _c.trim()) || "";
         if (!raw || Array.from(raw).some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127)) {
-          skipped++;
+          noteSkip("empty or control-character href", anchor);
           continue;
         }
         const url = new URL(raw, document2.baseURI);
@@ -3752,24 +3969,24 @@ ${JSON.stringify(items)}`;
           try {
             id = decodeURIComponent(url.hash.slice(1));
           } catch (e) {
-            skipped++;
+            noteSkip("malformed fragment percent-encoding", anchor);
             continue;
           }
           const target = document2.getElementById(id) || Array.from(document2.getElementsByName(id))[0];
           if (!target || !visibleTextParent(target, view, { ignoreAriaHidden: options.ignoreAriaHidden })) {
-            skipped++;
+            noteSkip("internal link target missing or not visible", anchor);
             continue;
           }
           let destination = destinationTargets.get(target);
           if (!destination) {
             if (destinations.length >= MAX_STRUCTURED_DESTINATIONS) {
               truncated = true;
-              skipped++;
+              noteSkip("destination budget reached", anchor);
               continue;
             }
             const targetRect = target.getBoundingClientRect();
             if (!Number.isFinite(targetRect.top)) {
-              skipped++;
+              noteSkip("invalid or invisible internal link destination", anchor);
               continue;
             }
             destination = `dest-${destinationTargets.size}`;
@@ -3783,7 +4000,7 @@ ${JSON.stringify(items)}`;
         } else {
           const uri = toNativeUri(url);
           if (!uri) {
-            skipped++;
+            noteSkip("unsupported URL scheme, userinfo or unsafe URI", anchor);
             continue;
           }
           action = { type: "uri", uri };
@@ -3852,7 +4069,7 @@ ${JSON.stringify(items)}`;
           addFragment({ x: rounded2(left), y: rounded2(top), width: rounded2(width), height: rounded2(height) });
         }
         if (!lineFragments.length) {
-          skipped++;
+          noteSkip("no clickable line rectangle inside visible canvas", anchor);
           continue;
         }
         links.push({
@@ -3861,10 +4078,81 @@ ${JSON.stringify(items)}`;
           description: cleanLinkDescription(anchor.getAttribute("aria-label") || anchor.textContent || "")
         });
       } catch (e) {
-        skipped++;
+        noteSkip("link skipped by validation or parse guard", anchor);
       }
     }
-    return { links, destinations, skipped, truncated };
+    return { links, destinations, skipped, truncated, skippedItems };
+  }
+  function collectLayoutFormFields(document2, options = {}) {
+    var _a, _b;
+    const view = document2.defaultView;
+    const items = [];
+    const unsupported = [];
+    if (!view) return { items, unsupported };
+    const cleanVal = (raw) => String(raw || "").replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, "").slice(0, 2e3);
+    const radioGroups = /* @__PURE__ */ new Map();
+    const controls = Array.from(document2.querySelectorAll("input,textarea,select")).slice(0, 2e3);
+    const canvasWidth = Math.max(64, Math.ceil(Math.max(((_a = document2.documentElement) == null ? void 0 : _a.scrollWidth) || 0, ((_b = document2.body) == null ? void 0 : _b.scrollWidth) || 0, view.innerWidth || 390)));
+    let index = 0;
+    for (const el of controls) {
+      checkpoint2(options);
+      index++;
+      if (el.closest(OWN_UI2) || el.disabled) continue;
+      if (!visibleTextParent(el, view)) continue;
+      const r = el.getBoundingClientRect();
+      if (!(r.width >= 6 && r.height >= 6)) continue;
+      const left = Math.max(0, Math.min(Math.max(0, canvasWidth - 1), r.left + view.scrollX));
+      const bbox = {
+        x: rounded2(left),
+        y: Math.max(0, rounded2(r.top + view.scrollY)),
+        width: Math.max(1, Math.min(canvasWidth - left, Math.round(r.width))),
+        height: Math.max(1, Math.round(r.height))
+      };
+      const rawName = (el.getAttribute("name") || el.getAttribute("id") || "").replace(/[^A-Za-z0-9_.:-]/g, "_");
+      const name = /^[A-Za-z0-9_.:-]{1,128}$/.test(rawName) ? rawName : `field_${index}`;
+      const label = cleanSingleLine(el.getAttribute("aria-label") || el.title || "", 200, "");
+      const base = __spreadValues({ name, rect: bbox }, label ? { label } : {});
+      const docY = r.top + view.scrollY;
+      if (el.tagName === "SELECT") {
+        const sel = el;
+        const opts = [];
+        for (const o of Array.from(sel.options || [])) {
+          const val = cleanVal(o.value || o.textContent || "").trim().slice(0, 500);
+          if (val && !opts.includes(val) && opts.length < 200) opts.push(val);
+        }
+        const current = cleanVal(sel.value || "");
+        if (opts.length > 0 && current && opts.includes(current)) {
+          items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "dropdown", value: current, options: opts }), docY, heightCss: r.height });
+        } else {
+          unsupported.push({ bbox, reason: "Dropdown current value is not among safely exportable options; appearance kept, no partial form field emitted" });
+        }
+      } else if (el.tagName === "TEXTAREA") {
+        items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "text", value: cleanVal(el.value || "") }), docY, heightCss: r.height });
+      } else {
+        const input = el;
+        const type = (input.type || "text").toLowerCase();
+        if (type === "checkbox") {
+          items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "checkbox", value: input.checked ? "true" : "false" }), docY, heightCss: r.height });
+        } else if (type === "radio") {
+          const key = input.name || name;
+          const existing = radioGroups.get(key);
+          if (existing) existing.count++;
+          else radioGroups.set(key, { bbox, count: 1 });
+        } else if (["text", "search", "email", "url", "tel", "number"].includes(type)) {
+          items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "text", value: cleanVal(input.value || "") }), docY, heightCss: r.height });
+        } else {
+          const why = type === "password" ? "Password input value intentionally not exported (privacy)" : type === "file" ? "File picker cannot be reproduced inside PDF" : type === "button" || type === "submit" || type === "reset" ? "Button actions rely on page JS and are not PDF form values" : `input[type=${type}] is outside the supported AcroForm subset`;
+          unsupported.push({ bbox, reason: `${why}; visual appearance retained` });
+        }
+      }
+    }
+    for (const [key, group] of radioGroups) {
+      unsupported.push({
+        bbox: group.bbox,
+        reason: `Radio group ${cleanSingleLine(key, 60)} (${group.count} options) requires multi-widget shared /V and mutual-exclusion appearance sync; v0.4.0 implements text/checkbox/dropdown AcroForm subset and retains radio visual appearance with explicit UNSUPPORTED_INTERACTION`
+      });
+    }
+    return { items, unsupported };
   }
   var sharedColorContext;
   var modernColorCache = /* @__PURE__ */ new Map();
@@ -5055,14 +5343,28 @@ ${JSON.stringify(items)}`;
     const fetchFont = options.fetchFont;
     const fontPreload = await preloadIconFonts(document2, __spreadValues(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), fetchFont ? { fetchFont } : {})).catch(() => null);
     const restoreHeaders = restoreParkedStickyHeaders(document2, document2.defaultView);
+    const openedDetails = [];
+    if (options.interactionState === "expand-all") {
+      for (const item of Array.from(document2.querySelectorAll("details:not([open])")).slice(0, 500)) {
+        const d = item;
+        d.open = true;
+        openedDetails.push(d);
+      }
+    }
     try {
       return await withExpandedPage(document2, (expanded) => captureStructuredDocumentExpanded(document2, options, expanded, width, fontPreload));
     } finally {
+      for (const d of openedDetails) {
+        try {
+          d.open = false;
+        } catch (e) {
+        }
+      }
       restoreHeaders();
     }
   }
   async function captureStructuredDocumentExpanded(document2, options = {}, expanded = false, width = capturePageWidth(document2), fontPreload = null) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c;
     const view = document2.defaultView;
     if (!view || !document2.body) throw new Error("EMPTY_PAGE");
     checkpoint2(options);
@@ -5074,6 +5376,17 @@ ${JSON.stringify(items)}`;
     const idealHeight = width * (options.contentRatio || 746 / 499);
     const boundaryHints = boundariesOf(document2, width, options.contentRatio);
     const warnings = [];
+    const losses = [];
+    const pushLoss = (entry) => {
+      losses.push(entry);
+    };
+    const sourceBbox = (el) => {
+      const r = el.getBoundingClientRect();
+      const x = Math.max(0, Math.min(Math.max(0, width - 1), r.left + view.scrollX));
+      const y = Math.max(0, r.top + view.scrollY);
+      const w = Math.max(1, Math.min(width - x, Math.max(1, r.width)));
+      return { x: rounded2(x), y: rounded2(y), width: rounded2(w), height: Math.max(1, rounded2(r.height || 1)) };
+    };
     const ariaTrap = detectAriaHiddenContentTrap(document2, view);
     const ignoreAriaHidden = Boolean(ariaTrap.active || options.ignoreAriaHidden);
     if (ariaTrap.active) {
@@ -5126,8 +5439,30 @@ ${JSON.stringify(items)}`;
       anchorCache.set(node, chain);
       return chain;
     };
+    function effectiveOpacity(element) {
+      let product = 1;
+      let node = element;
+      for (let depth = 0; node && depth < 64; depth++, node = node.parentElement) {
+        let raw = Number.NaN;
+        try {
+          raw = Number.parseFloat(view.getComputedStyle(node).opacity);
+        } catch (e) {
+          raw = Number.NaN;
+        }
+        if (Number.isFinite(raw)) product *= Math.max(0, Math.min(1, raw));
+        if (product <= 5e-4) return 0;
+      }
+      return product;
+    }
     const record = (element, source) => {
-      records.push({ order: order++, anchors: source ? anchorsFor(source) : [], element });
+      let out = element;
+      const sourceEl = source ? source.nodeType === 1 ? source : source.parentElement : null;
+      const pseudoComposed = element.type === "image" && element.ref.startsWith("img://pseudo-icon-");
+      if (sourceEl && !pseudoComposed) {
+        const op = effectiveOpacity(sourceEl);
+        if (op < 0.999) out = __spreadProps(__spreadValues({}, element), { opacity: Math.round(op * 1e4) / 1e4 });
+      }
+      records.push({ order: order++, anchors: source ? anchorsFor(source) : [], element: out });
     };
     const sourceUrl = ((_a = document2.location) == null ? void 0 : _a.href) || document2.baseURI || "";
     const htmlStyle = view.getComputedStyle(document2.documentElement);
@@ -5924,6 +6259,83 @@ ${JSON.stringify(items)}`;
     };
     const containerLines = /* @__PURE__ */ new Map();
     let pendingJoin = null;
+    const shadowTextCollected = /* @__PURE__ */ new WeakSet();
+    const verticalLossHosts = /* @__PURE__ */ new WeakSet();
+    const transformLossHosts = /* @__PURE__ */ new WeakSet();
+    const trackLossHosts = /* @__PURE__ */ new WeakSet();
+    const collectOpenShadowText = (shadowRoot, host) => {
+      const innerWalker = document2.createTreeWalker(
+        shadowRoot,
+        4
+        /* text */
+      );
+      let tNode = innerWalker.nextNode();
+      let localCount = 0;
+      while (tNode && localCount++ < 2e3) {
+        checkpoint2(options);
+        const tn = tNode;
+        const p = tn.parentElement;
+        tNode = innerWalker.nextNode();
+        if (!p || !(tn.textContent || "").trim()) continue;
+        if (p.closest("script,style,noscript,svg,canvas") || !visibleTextParent(p, view, { ignoreAriaHidden })) continue;
+        const st = view.getComputedStyle(p);
+        const fs = Number.parseFloat(st.fontSize);
+        if (!Number.isFinite(fs) || fs < 1 || fs > 512) continue;
+        const lsRaw = st.letterSpacing === "normal" ? 0 : Number.parseFloat(st.letterSpacing);
+        const ls = Number.isFinite(lsRaw) ? Math.max(-100, Math.min(100, lsRaw)) : 0;
+        const tt = (st.textTransform || "").trim();
+        const laid = textNodeLines(document2, tn, options);
+        for (const ln of laid.lines) {
+          const lr = ln.rect;
+          if (lr.width <= 0 || lr.height <= 0) continue;
+          const txt = truncateUtf162(applyCssTextTransform(ln.text, ["uppercase", "lowercase", "capitalize"].includes(tt) ? tt : ""), MAX_STRUCTURED_TEXT_LINE_CHARS);
+          if (!txt.trim()) continue;
+          const out = __spreadValues(__spreadValues({
+            type: "text",
+            text: txt,
+            x: rounded2(lr.left + view.scrollX),
+            y: rounded2(lr.top + view.scrollY),
+            width: rounded2(lr.width),
+            height: rounded2(lr.height),
+            fontSize: fs,
+            bold: /bold/.test(st.fontWeight) || Number.parseInt(st.fontWeight, 10) >= 600,
+            italic: /italic|oblique/.test(st.fontStyle),
+            color: androidColor(st.color) || "#111111",
+            clipX: ln.clipX === true
+          }, ls !== 0 ? { letterSpacing: ls } : {}), tt && ["uppercase", "lowercase", "capitalize"].includes(tt) ? { textTransform: tt } : {});
+          record(out, host);
+        }
+      }
+    };
+    if (options.interactionState !== "expand-all") {
+      const closedDetails = Array.from(document2.querySelectorAll("details:not([open])")).slice(0, 500);
+      if (closedDetails.length) {
+        pushLoss({ code: "INTERACTION_LIMIT_DOC", count: closedDetails.length, bbox: null, mechanism: "M2", severity: "info", reason: `Natural visible-state envelope keeps ${closedDetails.length} <details> collapsed (no hover/focus or click simulation); select expand-all to open static details` });
+        warnings.push(`${closedDetails.length} \u4E2A\u6298\u53E0 <details> \u6309\u5F53\u524D\u81EA\u7136\u53EF\u89C1\u6001\u4FDD\u7559\u5173\u95ED\u72B6\u6001\uFF08\u672A\u81EA\u52A8\u5C55\u5F00\uFF1B\u53EF\u5728\u5305\u7EDC\u83DC\u5355\u9009\u62E9\u5C55\u5F00\u5168\u90E8\uFF09`);
+      }
+    } else {
+      pushLoss({ code: "INTERACTION_LIMIT_DOC", count: 1, bbox: null, mechanism: "M2", severity: "info", reason: "expand-all envelope statically opened <details> only; JS-driven tabs/accordions/hover states are not simulated" });
+    }
+    let wideGamutDetected = false;
+    try {
+      wideGamutDetected = Array.from(document2.querySelectorAll("[style]")).slice(0, 2e3).some((el) => /display-p3|rec2020/i.test(el.getAttribute("style") || ""));
+      if (!wideGamutDetected) {
+        for (const sheet of Array.from(document2.styleSheets || []).slice(0, 20)) {
+          try {
+            const text = sheet.cssRules ? Array.from(sheet.cssRules).slice(0, 300).map((r) => r.cssText).join("\n") : "";
+            if (/display-p3|rec2020/i.test(text)) {
+              wideGamutDetected = true;
+              break;
+            }
+          } catch (e) {
+          }
+        }
+      }
+    } catch (e) {
+    }
+    if (wideGamutDetected) {
+      pushLoss({ code: "WIDE_GAMUT_L2", count: 1, bbox: null, mechanism: "M9", severity: "warn", category: "F5", reason: "Page uses display-p3/rec2020 wide-gamut colours; captured under default sRGB reference with gamut mapping/clipping (L2). Wide-gamut ICC capture remains gated on device+viewer verification." });
+    }
     const walker = document2.createTreeWalker(
       document2.body,
       1 | 4
@@ -5949,10 +6361,9 @@ ${JSON.stringify(items)}`;
           continue;
         }
         const style2 = view.getComputedStyle(parent);
-        if (style2.writingMode && style2.writingMode !== "horizontal-tb") {
-          truncatedText = true;
-          current = walker.nextNode();
-          continue;
+        if (style2.writingMode && style2.writingMode !== "horizontal-tb" && !verticalLossHosts.has(parent)) {
+          verticalLossHosts.add(parent);
+          pushLoss({ code: "UNSUPPORTED_TEXT", count: 1, bbox: sourceBbox(parent), mechanism: "M11", severity: "warn", category: "F6", reason: `vertical writing-mode=${style2.writingMode} kept as selectable text with horizontal approximated glyph direction (not pixel-identical)` });
         }
         const fontSize = Number.parseFloat(style2.fontSize);
         if (!Number.isFinite(fontSize) || fontSize < 1) {
@@ -6002,8 +6413,21 @@ ${JSON.stringify(items)}`;
           const line = laidOut2.lines[lineIndex];
           const lr = line.rect;
           if (lr.right <= textClip.left + 0.5 || lr.left >= textClip.right - 0.5 || lr.bottom <= textClip.top + 0.5 || lr.top >= textClip.bottom - 0.5) continue;
-          const lineText = truncateUtf162(line.text, MAX_STRUCTURED_TEXT_LINE_CHARS);
-          if (lineText.length !== line.text.length) truncatedText = true;
+          const ttRaw = (style2.textTransform || "").trim();
+          const ttSupported = Boolean(ttRaw && ["uppercase", "lowercase", "capitalize"].includes(ttRaw));
+          const transformedFull = applyCssTextTransform(line.text, ttSupported ? ttRaw : "");
+          const lineText = truncateUtf162(transformedFull, MAX_STRUCTURED_TEXT_LINE_CHARS);
+          if (lineText.length !== transformedFull.length || line.text.length > MAX_STRUCTURED_TEXT_LINE_CHARS) truncatedText = true;
+          if (ttRaw && !ttSupported && ttRaw !== "none" && !transformLossHosts.has(parent)) {
+            transformLossHosts.add(parent);
+            pushLoss({ code: "UNSUPPORTED_TEXT", count: 1, bbox: { x: rounded2(lr.left + view.scrollX), y: rounded2(lr.top + view.scrollY), width: Math.max(1, rounded2(lr.width)), height: Math.max(1, rounded2(lr.height)) }, mechanism: "M8", severity: "warn", category: "F6", reason: `Unsupported CSS text-transform=${cleanSingleLine(ttRaw, 40)}; original text kept` });
+          }
+          const lsParsed = !style2.letterSpacing || style2.letterSpacing === "normal" ? 0 : Number.parseFloat(style2.letterSpacing);
+          const lsValue = Number.isFinite(lsParsed) ? rounded2(Math.max(-100, Math.min(100, lsParsed))) : 0;
+          if (Number.isFinite(lsParsed) && Math.abs(lsParsed) > 100 && !trackLossHosts.has(parent)) {
+            trackLossHosts.add(parent);
+            pushLoss({ code: "UNSUPPORTED_TEXT", count: 1, bbox: { x: rounded2(lr.left + view.scrollX), y: rounded2(lr.top + view.scrollY), width: Math.max(1, rounded2(lr.width)), height: Math.max(1, rounded2(lr.height)) }, mechanism: "M8", severity: "warn", category: "F6", reason: `letter-spacing ${lsParsed}px clamped to ${lsValue}px contract bound` });
+          }
           if (!lineText.trim()) continue;
           const container = blockContainerOf(parent);
           if (lineIndex === 0 && pendingJoin && pendingJoin.target === text) {
@@ -6018,7 +6442,7 @@ ${JSON.stringify(items)}`;
             continue;
           }
           const joinSpace = joinNextSpace && lineIndex === laidOut2.lines.length - 1 && !/\s$/.test(lineText);
-          const elementOut = {
+          const elementOut = __spreadValues(__spreadValues(__spreadValues({
             type: "text",
             text: joinSpace ? `${lineText} ` : lineText,
             x: rounded2(line.rect.left + view.scrollX),
@@ -6033,7 +6457,7 @@ ${JSON.stringify(items)}`;
             italic: /italic|oblique/i.test(style2.fontStyle),
             color,
             clipX: line.clipX === true
-          };
+          }, lsValue !== 0 ? { letterSpacing: lsValue } : {}), ttSupported ? { textTransform: ttRaw } : {}), style2.writingMode && style2.writingMode !== "horizontal-tb" && ["horizontal-tb", "vertical-rl", "vertical-lr"].includes(style2.writingMode) ? { writingMode: style2.writingMode } : {});
           if (decoration2.line) {
             elementOut.textDecoration = decoration2.line;
             if (decorationColor && decorationColor !== color) elementOut.textDecorationColor = decorationColor;
@@ -6052,13 +6476,21 @@ ${JSON.stringify(items)}`;
       const tag = element.tagName.toUpperCase();
       const textVisible = visibleTextParent(element, view, { ignoreAriaHidden });
       const decorationOnly = !textVisible && visibleDecorationParent(element, view);
-      if (omittedNodes.has(element) || element.matches(OWN_UI2) || element.closest(OWN_UI2) || ((_b = element.parentElement) == null ? void 0 : _b.closest("svg,canvas")) || element.closest("[hidden],[inert],script,style,noscript,iframe,object,embed") || !textVisible && !decorationOnly && !hasPseudoBackgroundLayer(element)) {
+      const isOpaqueEmbed = tag === "IFRAME" || tag === "OBJECT" || tag === "EMBED";
+      if (omittedNodes.has(element) || element.matches(OWN_UI2) || element.closest(OWN_UI2) || ((_b = element.parentElement) == null ? void 0 : _b.closest("svg,canvas,iframe,object,embed")) || element.closest("[hidden],[inert],script,style,noscript") || !textVisible && !decorationOnly && !hasPseudoBackgroundLayer(element) && !isOpaqueEmbed) {
         current = walker.nextNode();
         continue;
       }
       const rect = element.getBoundingClientRect();
       const style = view.getComputedStyle(element);
       const shadow = element.shadowRoot;
+      if (shadow && !shadowTextCollected.has(shadow)) {
+        shadowTextCollected.add(shadow);
+        collectOpenShadowText(shadow, element);
+      }
+      if (!shadow && tag.includes("-") && element.childElementCount === 0 && !(element.textContent || "").trim() && rect.width >= 8 && rect.height >= 8 && elementVisibleBox(element)) {
+        pushLoss({ code: "OPAQUE_REGION", count: 1, bbox: sourceBbox(element), mechanism: "M1", severity: "opaque", category: "F1", reason: "Custom element without open shadow or child DOM may be a closed-shadow host: internal text is not enumerable" });
+      }
       if (shadow && tag.includes("-") && typeof shadow.querySelectorAll === "function" && addShadowMedia(element)) {
         current = walker.nextNode();
         continue;
@@ -6083,14 +6515,22 @@ ${JSON.stringify(items)}`;
           }
         } else unsupported++;
       } else if (tag === "SVG") addFallback(element, "icon", false, false);
-      else if (tag === "CANVAS") addFallback(element, "fallback", false, true);
-      else if (["IFRAME", "OBJECT", "EMBED"].includes(tag)) unsupported++;
-      else if (rect.width > 0 && rect.height > 0) {
+      else if (tag === "CANVAS") {
+        addFallback(element, "fallback", false, true);
+        pushLoss({ code: "OPAQUE_TEXT", count: 1, bbox: sourceBbox(element), mechanism: "M1", severity: "opaque", category: "F2", reason: "Canvas/WebGL internal text is painted in pixel buffer and not enumerable as DOM text" });
+      } else if (["IFRAME", "OBJECT", "EMBED"].includes(tag)) {
+        unsupported++;
+        pushLoss({ code: "OPAQUE_REGION", count: 1, bbox: sourceBbox(element), mechanism: "M1", severity: "opaque", category: "F1", reason: `<${tag.toLowerCase()}> embedded region cannot be enumerated into DOM text (cross-origin or opaque plugin); ledgered explicitly` });
+      } else if (rect.width > 0 && rect.height > 0) {
         const pseudoBgVisible = elementVisibleBox(element);
         if (pseudoBgVisible) addPseudoBackground(element, rect, pseudoBgVisible);
         const complex = Boolean(style.backgroundImage && style.backgroundImage !== "none" || style.clipPath && style.clipPath !== "none" || style.maskImage && style.maskImage !== "none");
-        if (complex) {
+        const hasBlend = Boolean(style.mixBlendMode && style.mixBlendMode !== "normal");
+        if (complex || hasBlend) {
           addFallback(element, "fallback", true, true);
+          if (hasBlend) {
+            pushLoss({ code: "BLEND_RASTERIZED", count: 1, bbox: sourceBbox(element), mechanism: "M9", severity: "degraded", category: "F5", reason: `mix-blend-mode=${style.mixBlendMode} has no PDF display-list state here; decoration rasterized locally and ledgered` });
+          }
           const visible = elementVisibleBox(element);
           if (visible) drawPseudoIcons(element, rect, visible);
         } else {
@@ -6121,6 +6561,64 @@ ${JSON.stringify(items)}`;
       }
       current = walker.nextNode();
     }
+    let rejectedBlankFallbacks = 0;
+    const checkFallbackBlank = async (data) => {
+      if (!data || data.length <= 32) return false;
+      try {
+        const ImageCtor = view.Image;
+        const img = await new Promise((resolve) => {
+          var _a2;
+          const image = new ImageCtor();
+          let done = false;
+          const finish = (v) => {
+            if (!done) {
+              done = true;
+              resolve(v);
+            }
+          };
+          const timer = setTimeout(() => finish(null), 4e3);
+          (_a2 = timer.unref) == null ? void 0 : _a2.call(timer);
+          image.onload = () => {
+            clearTimeout(timer);
+            finish(image);
+          };
+          image.onerror = () => {
+            clearTimeout(timer);
+            finish(null);
+          };
+          image.src = `data:image/png;base64,${data}`;
+        });
+        if (!img || !img.naturalWidth || !img.naturalHeight) return false;
+        const probe = document2.createElement("canvas");
+        const pw = Math.min(64, img.naturalWidth), ph = Math.min(64, img.naturalHeight);
+        probe.width = pw;
+        probe.height = ph;
+        const ctx = probe.getContext("2d");
+        if (!ctx) return false;
+        ctx.drawImage(img, 0, 0, pw, ph);
+        const pixels = ctx.getImageData(0, 0, pw, ph).data;
+        probe.width = 1;
+        probe.height = 1;
+        let sumL = 0, sumL2 = 0, sumA = 0, n = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          const a = pixels[i + 3];
+          sumA += a;
+          const af = a / 255;
+          const r = pixels[i] * af + 255 * (1 - af);
+          const g = pixels[i + 1] * af + 255 * (1 - af);
+          const b = pixels[i + 2] * af + 255 * (1 - af);
+          const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          sumL += l;
+          sumL2 += l * l;
+          n++;
+        }
+        if (!n) return false;
+        const meanA = sumA / n, meanL = sumL / n, stdL = Math.sqrt(Math.max(0, sumL2 / n - meanL * meanL));
+        return meanA < 6 || meanL < 12 && stdL < 12;
+      } catch (e) {
+        return false;
+      }
+    };
     let cursor = 0;
     let failedFallbacks = 0;
     let complexFallbacks = 0;
@@ -6144,6 +6642,13 @@ ${JSON.stringify(items)}`;
             failedRefs.add(task.ref);
             failedFallbacks++;
             break;
+          }
+          if (await checkFallbackBlank(resource.data)) {
+            failedRefs.add(task.ref);
+            failedFallbacks++;
+            rejectedBlankFallbacks++;
+            pushLoss({ code: "FALLBACK_BLANK_REJECTED", count: 1, bbox: sourceBbox(task.element), mechanism: "M4", severity: "degraded", category: "F2", reason: "Local fallback rejected by pixel alpha/variance check (blank or near-black frame); not accepted as preserved appearance" });
+            continue;
           }
           totalCharacters += resource.data.length;
           resources[task.ref] = resource;
@@ -6204,9 +6709,8 @@ ${JSON.stringify(items)}`;
       let insertAt = 0;
       for (let j = paintOrdered.length - 1; j >= 0; j--) {
         const later = paintOrdered[j];
-        if (later.element.type !== "rect" && later.element.type !== "image") continue;
         const overlap = overlapFraction(item.element, later.element);
-        const threshold = item.element.type === "text" ? 0.15 : 0.3;
+        const threshold = item.element.type === "text" || later.element.type === "text" ? 0.15 : 0.3;
         if (overlap < threshold) continue;
         if (comparePaintOrder(item, later) <= 0) continue;
         insertAt = j + 1;
@@ -6233,11 +6737,25 @@ ${JSON.stringify(items)}`;
       if (rows.length >= 3) paragraphKeepSpans.push({ top: rows[rows.length - 2].top, bottom: rows[rows.length - 1].bottom });
     }
     const keepSpans = [...textLineSpans, ...paragraphKeepSpans];
-    const plan = planStructuredSlices(height, idealHeight, boundaryHints, (_d = options.maxPages) != null ? _d : MAX_STRUCTURED_PAGES, keepSpans, __spreadProps(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), {
-      softSpans: cardKeepSpans
+    const envelopeStrategy = options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document";
+    const interactionState = options.interactionState === "expand-all" ? "expand-all" : "visible";
+    const hCap = Number.isFinite(options.hCap) && options.hCap >= 64 ? Math.floor(options.hCap) : DEFAULT_H_CAP;
+    const pCap = Number.isFinite(options.maxPages) ? Math.max(1, Math.min(MAX_STRUCTURED_PAGES, Math.floor(options.maxPages))) : DEFAULT_P_CAP;
+    const plannedSourceHeight = Math.min(height, hCap);
+    const plan = planStructuredSlices(plannedSourceHeight, idealHeight, boundaryHints.filter((b) => b > 0 && b < plannedSourceHeight), pCap, keepSpans, __spreadProps(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), {
+      softSpans: cardKeepSpans.filter((span) => span.top < plannedSourceHeight)
     }));
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
+    const lastSlice = plan.slices[plan.slices.length - 1];
+    const finalHeight = Math.min(plannedSourceHeight, height, lastSlice.top + lastSlice.height);
+    const truncatedEnvelope = height > hCap + 0.5 || finalHeight < height - 0.5 || plan.truncated;
+    const stopReason = !truncatedEnvelope ? "complete" : finalHeight >= hCap - 0.5 ? "h-cap" : "p-cap";
     if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u7ED3\u6784\u5316\u5143\u7D20\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
+    if (truncatedEnvelope) {
+      const coverage = Math.min(1, finalHeight / Math.max(1, height));
+      pushLoss({ code: "CONTENT_TRUNCATED", count: 1, bbox: null, mechanism: "M5", severity: "warn", category: "F4", reason: `Envelope stopped at ${Math.round(finalHeight)}px of ${height}px (coverage=${(coverage * 100).toFixed(2)}%, H_cap=${hCap}, pCap=${pCap}, stopReason=${stopReason})` });
+      warnings.push(`\u9875\u9762\u5DF2\u6309\u5305\u7EDC\u622A\u65AD\uFF08CONTENT_TRUNCATED\uFF09\uFF1A\u8986\u76D6\u7387 ${(coverage * 100).toFixed(2)}%\uFF0C\u539F\u56E0 ${stopReason}\uFF08H_cap=${hCap}px\uFF0CpCap=${pCap}\uFF09`);
+    }
     if (plan.linesCut) warnings.push(`${plan.linesCut} \u5904\u53D7\u4FDD\u62A4\u6587\u672C\u884C\u6216\u5361\u7247\u533A\u95F4\u56E0\u7F3A\u5C11\u5B89\u5168\u5206\u9875\u95F4\u9699\u88AB\u5207\u5206`);
     if (omittedFixedOverlays.length) warnings.push("\u5DF2\u7701\u7565\u906E\u6321\u6B63\u6587\u7684\u60AC\u6D6E\u56FA\u5B9A\u5F15\u5BFC\u6761\u6216\u5F39\u7A97\uFF08\u5982 App \u4E0B\u8F7D\u60AC\u6D6E\u6309\u94AE\u3001Cookie \u540C\u610F\u5F39\u7A97\uFF09");
     if (duplicateFixedOverlays.length) warnings.push("\u5DF2\u5FFD\u7565\u4E0E\u6B63\u6587\u91CD\u590D\u7684\u5438\u9876\u60AC\u6D6E\u5BFC\u822A\uFF08\u6EDA\u52A8\u540E\u6B8B\u7559\u5728\u89C6\u53E3\u9876\u90E8\u7684\u514B\u9686\u680F\uFF09");
@@ -6261,30 +6779,855 @@ ${JSON.stringify(items)}`;
     if (failedFallbacks) warnings.push(`${failedFallbacks} \u4E2A\u72EC\u7ACB\u56FE\u6807\u6216\u5C40\u90E8\u964D\u7EA7\u533A\u57DF\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u5DF2\u8DF3\u8FC7`);
     if (complexFallbacks) warnings.push(`${complexFallbacks} \u5904\u753B\u5E03\u6216\u590D\u6742\u80CC\u666F\u5DF2\u6309\u72EC\u7ACB\u5C40\u90E8\u56FE\u50CF\u4FDD\u7559\uFF0C\u672A\u751F\u6210\u6574\u9875\u622A\u56FE`);
     if (fallbackOverflow) warnings.push(`${fallbackOverflow} \u5904\u5C40\u90E8\u964D\u7EA7\u5185\u5BB9\u8D85\u8FC7\u6570\u91CF\u4E0A\u9650\uFF0C\u5DF2\u8DF3\u8FC7`);
-    if (unsupported) warnings.push(`${unsupported} \u5904\u5D4C\u5165\u5185\u5BB9\u65E0\u6CD5\u5B89\u5168\u62C6\u5206\uFF0C\u5DF2\u8DF3\u8FC7`);
+    if (unsupported) warnings.push(`${unsupported} \u5904\u5D4C\u5165\u5185\u5BB9\u65E0\u6CD5\u5B89\u5168\u62C6\u5206\uFF0C\u5DF2\u8DF3\u8FC7\uFF08\u5747\u5DF2\u9010\u9879\u8BB0\u5165 losses \u8D26\u672C\uFF09`);
+    if (budgetStopped) pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M5", reason: "44MiB total image budget reached; remaining local fallbacks skipped" });
+    if (fallbackOverflow > 0) pushLoss({ code: "PAGE_BUDGET_REACHED", count: fallbackOverflow, bbox: null, mechanism: "M5", reason: `${fallbackOverflow} local fallbacks exceeded MAX_LOCAL_FALLBACKS cap` });
+    if (pseudoIconDropped > 0) pushLoss({ code: "PAGE_BUDGET_REACHED", count: pseudoIconDropped, bbox: null, mechanism: "M5", reason: `${pseudoIconDropped} pseudo icons exceeded icon cap` });
+    if (failedFallbacks > 0 && rejectedBlankFallbacks < failedFallbacks) {
+      pushLoss({ code: "PAGE_BUDGET_REACHED", count: failedFallbacks - rejectedBlankFallbacks, bbox: null, mechanism: "M5", reason: `${failedFallbacks - rejectedBlankFallbacks} local fallbacks could not be rasterized or exceeded per-image limits` });
+    }
+    if (laidOut.truncated || truncatedText) pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M5", reason: "Structured element/text/JSON budget limit reached during slice layout" });
+    if (plan.linesCut > 0) pushLoss({ code: "PROTECTED_SPAN_CUT", count: plan.linesCut, bbox: { x: 0, y: 0, width, height: Math.max(1, Math.round(finalHeight)) }, mechanism: "M6", severity: "warn", category: "F4", reason: `${plan.linesCut} protected line/card spans crossed slice boundaries (protected-span warning, distinct from placed text bbox crossings)` });
+    for (const item of collectedLinks.skippedItems) {
+      pushLoss({ code: "LINK_SKIPPED", count: 1, bbox: item.bbox, mechanism: "M12", severity: "warn", reason: item.reason });
+    }
+    if (collectedLinks.truncated || linkLayout.truncated) {
+      pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M12", reason: "Link/destination budget or cross-slice link layout limit reached" });
+    }
+    const formData = collectLayoutFormFields(document2, options);
+    for (const item of formData.unsupported) {
+      pushLoss({ code: "UNSUPPORTED_INTERACTION", count: 1, bbox: item.bbox, mechanism: "M3", severity: "warn", category: "F5", reason: item.reason });
+    }
+    const docHeadings = [];
+    for (const hEl of Array.from(document2.querySelectorAll("h1,h2,h3,h4,h5,h6")).slice(0, 2e3)) {
+      const r = hEl.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || !visibleTextParent(hEl, view, { ignoreAriaHidden })) continue;
+      const text = cleanSingleLine(hEl.textContent || "", 300, "");
+      if (text) docHeadings.push({ level: Number(hEl.tagName[1]), text, y: Math.max(0, r.top + view.scrollY) });
+    }
+    let textBboxCrossings = 0;
+    laidOut.pages.forEach((pageEls, idx) => {
+      const sh = plan.slices[idx].height;
+      for (const el of pageEls) {
+        if (el.type === "text" && (el.y < -0.5 || el.y + el.height > sh + 0.5)) textBboxCrossings++;
+      }
+    });
+    if (textBboxCrossings > 0) {
+      pushLoss({ code: "TEXT_BBOX_CROSSING", count: textBboxCrossings, bbox: { x: 0, y: 0, width, height: Math.max(1, Math.round(finalHeight)) }, mechanism: "M6", severity: "warn", reason: `${textBboxCrossings} placed text elements cross their slice bbox bounds` });
+    }
+    const finalLosses = finalizeLosses(losses);
+    const coverageRatio = height > 0 ? Math.min(1, finalHeight / height) : 1;
+    const envelope = buildDefaultEnvelope({
+      strategy: envelopeStrategy,
+      interactionState,
+      hCap,
+      pCap,
+      finalHeightPx: Math.round(finalHeight * 1e3) / 1e3,
+      coverageRatio: Math.round(coverageRatio * 1e6) / 1e6,
+      stopReason,
+      frozen: true,
+      snapshotId: fingerprintText(`v4|${envelopeStrategy}|${interactionState}|${width}|${hCap}|${pCap}|${Math.round(finalHeight)}|${document2.title}`)
+    });
+    const eligibleLinks = collectedLinks.links.length + collectedLinks.skipped;
+    const linkCoverage = eligibleLinks > 0 ? collectedLinks.links.length / eligibleLinks : null;
+    const emptyPages = laidOut.pages.filter((els) => els.length === 0).length;
+    const attStatus = finalLosses.length === 0 && textBboxCrossings === 0 ? "PASS" : "PARTIAL";
     return {
       contract: {
         contract: "pdf-blitzkrieg/page-content",
-        version: 3,
-        meta: {
+        version: 4,
+        meta: __spreadValues({
           title: document2.title.trim().slice(0, 300) || "Untitled",
-          sourceUrl,
+          sourceUrl: safeSourceUrl(sourceUrl),
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-          layout: "structured"
-        },
-        pages: laidOut.pages.map((elements, index) => ({ blocks: [{
-          type: "layout",
-          sourceWidth: width,
-          sourceHeight: plan.slices[index].height,
-          elements,
-          links: linkLayout.links[index],
-          destinations: linkLayout.destinations[index]
-        }] })),
-        resources
+          layout: "structured",
+          captureMode: "semantic",
+          coverageClass: "U_sem",
+          envelope
+        }, options.riskRecord ? { risk: options.riskRecord } : {}),
+        pages: laidOut.pages.map((elements, index) => {
+          const slice = plan.slices[index];
+          const sliceTop = slice.top, sliceH = slice.height;
+          const pageHeadings = docHeadings.filter((h) => h.y >= sliceTop - 0.5 && h.y < sliceTop + sliceH).map((h) => ({ level: h.level, text: h.text, y: rounded2(Math.max(0, Math.min(sliceH, h.y - sliceTop))) }));
+          const pageForms = [];
+          const namesInSlice = /* @__PURE__ */ new Set();
+          for (const item of formData.items) {
+            if (item.docY < sliceTop - 0.5 || item.docY >= sliceTop + sliceH) continue;
+            let fname = item.field.name;
+            let suffix = 2;
+            while (namesInSlice.has(fname)) fname = `${item.field.name.slice(0, 110)}__${suffix++}`;
+            namesInSlice.add(fname);
+            const localY = Math.max(0, Math.min(sliceH - 0.5, item.docY - sliceTop));
+            const localH = Math.max(0.5, Math.min(item.field.rect.height, sliceH - localY));
+            const fx = Math.max(0, Math.min(Math.max(0, width - 1), item.field.rect.x));
+            const fw = Math.max(0.5, Math.min(item.field.rect.width, width - fx));
+            pageForms.push(__spreadProps(__spreadValues({}, item.field), { name: fname, rect: { x: rounded2(fx), y: rounded2(localY), width: rounded2(fw), height: rounded2(localH) } }));
+          }
+          return { blocks: [{
+            type: "layout",
+            sourceWidth: width,
+            sourceHeight: slice.height,
+            elements,
+            links: linkLayout.links[index],
+            destinations: linkLayout.destinations[index],
+            headings: pageHeadings,
+            formFields: pageForms
+          }] };
+        }),
+        resources,
+        losses: finalLosses,
+        attestation: {
+          status: attStatus,
+          scope: "contract-geometry",
+          referenceRasterizer: "",
+          dpi: 0,
+          mad: null,
+          deltaGt8Ratio: null,
+          linkCoverage,
+          textBboxCrossings,
+          blankPages: emptyPages,
+          blankFallbacksAccepted: 0,
+          notes: [
+            "Contract-geometry attestation only (placed text bbox + link ledger + budget closure). Pixel MAD/delta>8 and Android Skia PDF bytes require external/device render-back.",
+            `linesCut (protected-span warnings) = ${plan.linesCut}; rejectedBlankFallbacks = ${rejectedBlankFallbacks}; acceptedBlankFallbacks = 0`
+          ]
+        }
       },
       images,
       warnings
     };
+  }
+
+  // src/mode-policy.ts
+  var FEATURE_LABELS = {
+    "cross-origin-iframe": "\u8DE8\u57DF iframe\uFF08\u9875\u9762\u811A\u672C\u53D7\u540C\u6E90\u7B56\u7565\u9694\u79BB\uFF0C\u8BED\u4E49\u6A21\u5F0F\u8BFB\u4E0D\u5230\u5185\u90E8\u6587\u5B57\u4E0E\u63A7\u4EF6\uFF09",
+    "same-origin-iframe": "\u540C\u6E90 iframe\uFF08\u7ED3\u6784\u5316\u6A21\u5F0F\u9ED8\u8BA4\u53EA\u8BB0\u5F55\u533A\u57DF\u4E0E\u8D26\u672C\uFF0C\u4E0D\u5C55\u5F00\u8DE8\u6587\u6863\u8BED\u4E49\u6D41\uFF09",
+    "embedded-object": "\u5D4C\u5165\u5BF9\u8C61 `<object>` / `<embed>`\uFF08\u65E0\u6CD5\u62C6\u6210\u72EC\u7ACB DOM \u6587\u672C\uFF09",
+    "closed-shadow-suspected": "\u7591\u4F3C\u5C01\u95ED Shadow DOM \u81EA\u5B9A\u4E49\u7EC4\u4EF6\uFF08\u5185\u90E8\u7ED3\u6784\u5BF9\u811A\u672C\u4E0D\u53EF\u89C1\uFF09",
+    "canvas-present": "Canvas / WebGL \u753B\u5E03\uFF08\u753B\u9762\u7531\u50CF\u7D20\u6216 GPU \u7740\u8272\u5668\u7ED8\u5236\uFF0C\u5185\u90E8\u6587\u5B57\u4E0D\u5728 DOM \u6587\u672C\u8282\u70B9\u4E2D\uFF09",
+    "tainted-canvas": "\u88AB\u8DE8\u6E90\u56FE\u50CF\u6C61\u67D3\u7684 Canvas\uFF08\u50CF\u7D20\u8BFB\u53D6\u88AB\u6D4F\u89C8\u5668\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\uFF09",
+    "cross-origin-media": "\u8DE8\u6E90\u6216\u65E0\u5C01\u9762\u5A92\u4F53\uFF08\u89C6\u9891\u5F53\u524D\u5E27/\u8DE8\u6E90\u753B\u9762\u5728\u514B\u9686\u4E2D\u53EF\u80FD\u7A7A\u767D\u6216\u9ED1\u5757\uFF09",
+    "external-svg-use": "\u8DE8\u6E90\u5916\u90E8 SVG `<use>` \u5F15\u7528\uFF08\u56FE\u6807\u5F15\u7528\u8DE8\u57DF\u52A0\u8F7D\uFF09",
+    "paint-worklet-or-blend": "Paint Worklet / \u6DF7\u5408\u6A21\u5F0F / backdrop-filter \u590D\u6742\u7ED8\u5236\uFF08\u8D85\u51FA PDF \u57FA\u7840\u56FE\u5F62\u767D\u540D\u5355\uFF09",
+    "wide-gamut-color": "\u5E7F\u8272\u57DF\u989C\u8272\uFF08display-p3 / rec2020\uFF0C\u9ED8\u8BA4 sRGB \u53C2\u7167\u4F1A\u53D1\u751F\u8272\u57DF\u6620\u5C04\u6216\u88C1\u526A\uFF0C\u6807\u8BB0 L2\uFF09"
+  };
+  var FEATURE_LIMIT_CODES = {
+    "cross-origin-iframe": ["OPAQUE_REGION"],
+    "same-origin-iframe": ["OPAQUE_REGION"],
+    "embedded-object": ["OPAQUE_REGION"],
+    "closed-shadow-suspected": ["OPAQUE_REGION"],
+    "canvas-present": ["OPAQUE_REGION", "FALLBACK_BLANK_REJECTED"],
+    "tainted-canvas": ["FALLBACK_BLANK_REJECTED", "OPAQUE_REGION"],
+    "cross-origin-media": ["OPAQUE_REGION"],
+    "external-svg-use": ["OPAQUE_REGION"],
+    "paint-worklet-or-blend": ["BLEND_RASTERIZED"],
+    "wide-gamut-color": ["WIDE_GAMUT_L2"]
+  };
+  function safeRectVisible(el, view) {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) return false;
+      const s = view.getComputedStyle(el);
+      return s.display !== "none" && s.visibility !== "hidden";
+    } catch (e) {
+      return false;
+    }
+  }
+  function detectCaptureRisks(document2) {
+    var _a;
+    const features = /* @__PURE__ */ new Set();
+    const view = document2.defaultView || (typeof window !== "undefined" ? window : null);
+    const base = document2.baseURI || ((_a = document2.location) == null ? void 0 : _a.href) || "https://localhost/";
+    const frames = Array.from(document2.querySelectorAll("iframe"));
+    for (let i = 0; i < Math.min(frames.length, 64); i++) {
+      const frame = frames[i];
+      if (!view || !safeRectVisible(frame, view)) continue;
+      const src = (frame.getAttribute("src") || "").trim();
+      let crossOrigin = true;
+      try {
+        const u = new URL(src || base, base);
+        crossOrigin = u.origin !== new URL(base).origin;
+        if (!crossOrigin) {
+          try {
+            const _ = frame.contentDocument;
+            if (!_ || frame.contentDocument !== _) {
+            }
+          } catch (e) {
+            crossOrigin = true;
+          }
+        }
+      } catch (e) {
+        crossOrigin = true;
+      }
+      features.add(crossOrigin ? "cross-origin-iframe" : "same-origin-iframe");
+    }
+    let objectCount = 0;
+    for (const el of Array.from(document2.querySelectorAll("object, embed"))) {
+      if (objectCount++ >= 32) break;
+      if (!view || safeRectVisible(el, view)) features.add("embedded-object");
+    }
+    let canvasCount = 0;
+    let probedCanvases = 0;
+    for (const canvas of Array.from(document2.querySelectorAll("canvas"))) {
+      if (canvasCount++ >= 64) break;
+      if (view && !safeRectVisible(canvas, view)) continue;
+      features.add("canvas-present");
+      if (probedCanvases++ >= 16) continue;
+      try {
+        if (typeof canvas.toDataURL === "function") canvas.toDataURL();
+      } catch (e) {
+        features.add("tainted-canvas");
+      }
+    }
+    let closedSuspects = 0;
+    let mediaScanned = 0;
+    let blendScanned = 0;
+    const allElements = Array.from(document2.querySelectorAll("*"));
+    for (let i = 0; i < Math.min(allElements.length, 3e3); i++) {
+      const el = allElements[i];
+      const tag = el.tagName;
+      if (tag.includes("-") && !el.shadowRoot && el.childElementCount === 0 && !(el.textContent || "").trim() && closedSuspects < 64 && (!view || safeRectVisible(el, view))) {
+        closedSuspects++;
+        features.add("closed-shadow-suspected");
+      }
+      if ((tag === "VIDEO" || tag === "AUDIO") && mediaScanned < 32) {
+        mediaScanned++;
+        if (view && safeRectVisible(el, view)) {
+          try {
+            const src = el.currentSrc || el.getAttribute("src") || "";
+            const video = el;
+            if (!src || video.readyState !== void 0 && video.readyState < 2 || src && new URL(src, base).origin !== new URL(base).origin) {
+              features.add("cross-origin-media");
+            }
+          } catch (e) {
+            features.add("cross-origin-media");
+          }
+        }
+      }
+      if (blendScanned < 600) {
+        blendScanned++;
+        try {
+          const inline = el.style;
+          const blend = inline && inline.mixBlendMode ? inline.mixBlendMode : view ? view.getComputedStyle(el).mixBlendMode : "normal";
+          const filter = inline && inline.backdropFilter ? inline.backdropFilter : view ? view.getComputedStyle(el).backdropFilter : "none";
+          if (blend && blend !== "normal" || filter && filter !== "none" || inline && /paint\(/.test(inline.cssText)) {
+            features.add("paint-worklet-or-blend");
+          }
+        } catch (e) {
+        }
+      }
+    }
+    for (const use of Array.from(document2.querySelectorAll("use")).slice(0, 64)) {
+      const href = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
+      if (!href || !href.startsWith("#")) {
+        try {
+          if (new URL(href || base, base).origin !== new URL(base).origin) features.add("external-svg-use");
+        } catch (e) {
+          features.add("external-svg-use");
+        }
+      }
+    }
+    let wideGamut = false;
+    try {
+      const inlineWide = Array.from(document2.querySelectorAll("[style]")).slice(0, 2e3).some((el) => /display-p3|rec2020/i.test(el.getAttribute("style") || ""));
+      wideGamut = inlineWide;
+      if (!wideGamut) {
+        for (const sheet of Array.from(document2.styleSheets || []).slice(0, 30)) {
+          try {
+            const rules = sheet.cssRules;
+            const sample = rules ? Array.from(rules).slice(0, 300).map((r) => r.cssText).join("\n") : "";
+            if (/display-p3|rec2020|@color-profile/i.test(sample)) {
+              wideGamut = true;
+              break;
+            }
+          } catch (e) {
+          }
+        }
+      }
+    } catch (e) {
+    }
+    if (wideGamut) features.add("wide-gamut-color");
+    const orderedFeatures = Array.from(features).sort();
+    const risky = orderedFeatures.length > 0;
+    const reasons = {};
+    const semanticLimitations = [];
+    for (const f of orderedFeatures) {
+      reasons[f] = FEATURE_LABELS[f] || f;
+      const codes = FEATURE_LIMIT_CODES[f] || [];
+      for (const code of codes) if (!semanticLimitations.includes(code)) semanticLimitations.push(code);
+    }
+    const promptText = [
+      risky ? `\u672C\u9875\u68C0\u6D4B\u5230 ${orderedFeatures.length} \u7C7B\u9700\u8981\u89C6\u89C9\u4FDD\u771F\u6216\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\u7684\u5185\u5BB9\u7279\u5F81\uFF0C\u8BF7\u9009\u62E9\u751F\u6210\u6A21\u5F0F\uFF08\u4E0D\u4F1A\u81EA\u52A8\u66FF\u4F60\u5207\u6362\uFF09\uFF1A` : "\u672A\u68C0\u6D4B\u5230\u5FC5\u987B\u89C6\u89C9\u4FDD\u771F\u7684\u98CE\u9669\u7279\u5F81\u3002",
+      "",
+      "\u547D\u4E2D\u7684\u7279\u5F81\uFF1A",
+      ...orderedFeatures.map((f) => `- ${reasons[f] || f}`),
+      "",
+      "\u4E24\u79CD\u6A21\u5F0F\u7684\u6548\u679C\u4E0E\u4EE3\u4EF7\uFF1A",
+      "1) \u8BED\u4E49\u6A21\u5F0F\uFF08structured\uFF09\uFF1A\u6587\u5B57\u53EF\u9009\u53EF\u641C\u3001\u94FE\u63A5\u53EF\u70B9\u3001\u6807\u9898\u751F\u6210 PDF \u4E66\u7B7E\u3001\u652F\u6301\u90E8\u5206\u8868\u5355\u57DF\uFF0CPDF \u4F53\u79EF\u5C0F\u3002",
+      "   \u5C40\u9650\uFF1A\u8DE8\u57DF iframe\u3001\u5C01\u95ED Shadow DOM\u3001Canvas/WebGL \u5185\u90E8\u50CF\u7D20\u4E0E\u6587\u5B57\u3001\u590D\u6742 blend/worklet \u7ED8\u5236\u53EF\u80FD\u7F3A\u5931\u6216\u9700\u5C40\u90E8\u964D\u7EA7\uFF1B",
+      "   \u4E0D\u627F\u8BFA\u4E0E\u539F\u7F51\u9875\u50CF\u7D20\u4E00\u81F4\uFF08\u53EA\u627F\u8BFA\u6587\u672C/\u94FE\u63A5/\u6392\u7248\u51E0\u4F55\u4E0E losses \u8D26\u672C\uFF09\u3002\u82E5\u4F60\u9009\u8BED\u4E49\u6A21\u5F0F\uFF0C\u6240\u6709\u9650\u5236\u4F1A\u663E\u5F0F\u5217\u51FA\u5E76\u5199\u5165 losses \u8D26\u672C\u3002",
+      "2) \u89C6\u89C9\u5B8C\u5907\u6A21\u5F0F\uFF08visual-complete\uFF09\uFF1A\u901A\u8FC7\u53D7\u4FE1\u4EFB\u6805\u683C\u6355\u83B7\u9762\uFF08\u5982 Chrome \u8C03\u8BD5\u534F\u8BAE\u622A\u56FE\u6216\u6269\u5C55\u622A\u56FE\uFF09\u622A\u53D6\u6D4F\u89C8\u5668\u5408\u6210\u540E\u7684\u50CF\u7D20\uFF0C",
+      "   \u5916\u89C2\u6700\u63A5\u8FD1\u539F\u7F51\u9875\u5E76\u53E0\u52A0\u53EF\u641C\u7D22\u6587\u5B57\u5C42\uFF1B\u4EE3\u4EF7\u662F PDF \u4F53\u79EF\u66F4\u5927\u3001\u4F9D\u8D56\u53D7\u4FE1\u4EFB\u622A\u56FE\u5165\u53E3\uFF08\u7EAF\u6CB9\u7334\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u9762\u65F6\u4F1A\u660E\u786E\u63D0\u793A\u4E0D\u53EF\u7528\uFF0C\u4E0D\u4F1A\u62FF\u514B\u9686\u5192\u5145\uFF09\u3002",
+      wideGamut ? "\u53E6\uFF1A\u9875\u9762\u542B\u5E7F\u8272\u57DF\u989C\u8272\uFF0C\u9ED8\u8BA4\u7EDF\u4E00\u6309 sRGB \u8F93\u51FA\u5E76\u8BB0 L2 \u8D26\u672C\uFF08\u5E7F\u8272\u57DF ICC \u6355\u83B7\u9700\u771F\u673A+\u9605\u8BFB\u5668\u9A8C\u8BC1\u540E\u624D\u5F00\u653E\uFF09\u3002" : ""
+    ].filter(Boolean).join("\n");
+    return { features: orderedFeatures, risky, reasons, promptText, semanticLimitations, wideGamutDetected: wideGamut };
+  }
+  function buildModeRiskRecord(assessment, chosenMode, promptShown, choiceSource, limitationsPresented) {
+    const limitCodes = [];
+    if (chosenMode === "semantic") {
+      for (const f of assessment.features) {
+        for (const code of FEATURE_LIMIT_CODES[f] || []) {
+          if (!limitCodes.includes(code) && limitCodes.length < 50) limitCodes.push(code);
+        }
+      }
+    }
+    return {
+      riskFeatures: assessment.risky ? assessment.features.slice() : [],
+      promptShown: Boolean(promptShown),
+      selectedMode: chosenMode,
+      choiceSource,
+      limitationsPresented: chosenMode === "semantic" && assessment.risky ? Boolean(limitationsPresented) : false,
+      semanticLimitCodes: chosenMode === "semantic" ? limitCodes : []
+    };
+  }
+
+  // src/raster-capture.ts
+  function planRasterSlices(imageHeightPx, maxSliceHeightPx, isBlankRow) {
+    const slices = [];
+    let forcedCount = 0;
+    if (!Number.isFinite(imageHeightPx) || imageHeightPx <= 0 || !Number.isFinite(maxSliceHeightPx) || maxSliceHeightPx <= 0) {
+      return { slices, forcedCount };
+    }
+    let top = 0;
+    while (top < imageHeightPx - 0.01) {
+      const remaining = imageHeightPx - top;
+      if (remaining <= maxSliceHeightPx) {
+        slices.push({ top, height: remaining, forced: false });
+        break;
+      }
+      const minCut = Math.floor(top + maxSliceHeightPx * 0.55);
+      const maxCut = Math.floor(top + maxSliceHeightPx);
+      let cut = maxCut;
+      let forced = true;
+      if (isBlankRow) {
+        for (let y = maxCut; y >= minCut; y--) {
+          if (isBlankRow(y)) {
+            cut = y;
+            forced = false;
+            break;
+          }
+        }
+      }
+      cut = Math.max(top + 1, Math.min(maxCut, cut));
+      if (forced) forcedCount++;
+      slices.push({ top, height: cut - top, forced });
+      top = cut;
+    }
+    return { slices, forcedCount };
+  }
+  function getGlobalProvider() {
+    const hook = globalThis.__PDF_BLITZKRIEG_TRUSTED_RASTER__;
+    return hook && typeof hook.captureViewport === "function" ? hook : void 0;
+  }
+  function decodeImage(view, dataUrl) {
+    return new Promise((resolve, reject) => {
+      var _a;
+      const ImageCtor = view.Image;
+      const img = new ImageCtor();
+      const timer = setTimeout(() => reject(new Error("TRUSTED_FRAME_DECODE_TIMEOUT")), 15e3);
+      (_a = timer.unref) == null ? void 0 : _a.call(timer);
+      img.onload = () => {
+        clearTimeout(timer);
+        resolve(img);
+      };
+      img.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error("TRUSTED_FRAME_DECODE_FAILED"));
+      };
+      img.src = dataUrl;
+    });
+  }
+  function sampleBlankRows(canvas) {
+    const w = canvas.width, h = canvas.height;
+    const flags = new Uint8Array(h);
+    try {
+      const ctx = canvas.getContext("2d");
+      if (!ctx || w < 1 || h < 1) return flags;
+      const img = ctx.getImageData(0, 0, w, h).data;
+      const stepX = Math.max(1, Math.floor(w / 32));
+      for (let y = 0; y < h; y++) {
+        let sum = 0, sumSq = 0, n = 0;
+        for (let x = 0; x < w; x += stepX) {
+          const i = (y * w + x) * 4;
+          const luma = 0.2126 * img[i] + 0.7152 * img[i + 1] + 0.0722 * img[i + 2];
+          sum += luma;
+          sumSq += luma * luma;
+          n++;
+        }
+        const mean = n ? sum / n : 0;
+        const variance = n ? Math.max(0, sumSq / n - mean * mean) : 0;
+        if (Math.sqrt(variance) < 2.5) flags[y] = 1;
+      }
+    } catch (e) {
+    }
+    return flags;
+  }
+  function appendShadowOrNodeText(docOwner, rootNode, view, options, texts, counter, depth) {
+    var _a;
+    if (depth > 6) return;
+    const walker = docOwner.createTreeWalker(rootNode, 4);
+    let node = walker.nextNode();
+    while (node) {
+      if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+      if (++counter.n > 2e4) return;
+      const textNode = node;
+      const parent = textNode.parentElement;
+      if (parent && (textNode.textContent || "").trim() && visibleTextParent(parent, view) && !parent.closest("script,style,noscript,svg,canvas,iframe,object,embed,#pdf-blitzkrieg-generate")) {
+        const cs = view.getComputedStyle(parent);
+        const fontSize = Number.parseFloat(cs.fontSize);
+        if (!(fontSize >= 1 && fontSize <= 512)) {
+          node = walker.nextNode();
+          continue;
+        }
+        const lsRaw = cs.letterSpacing === "normal" ? 0 : Number.parseFloat(cs.letterSpacing);
+        const ls = Number.isFinite(lsRaw) ? Math.max(-100, Math.min(100, lsRaw)) : 0;
+        const laidOut = textNodeLines(docOwner, textNode, options);
+        for (const line of laidOut.lines) {
+          const r = line.rect;
+          const t = line.text.replace(/\s+$/, "");
+          if (!t.trim()) continue;
+          texts.push(__spreadProps(__spreadValues({
+            type: "text",
+            text: t.slice(0, 2e3),
+            x: Math.max(0, Math.round(r.left + view.scrollX)),
+            y: Math.max(0, Math.round(r.top + view.scrollY)),
+            width: Math.max(1, Math.round(r.width)),
+            height: Math.max(1, Math.round(r.height)),
+            fontSize,
+            bold: /bold|^[6-9]00$/.test(cs.fontWeight),
+            italic: /italic|oblique/.test(cs.fontStyle),
+            color: "#000000",
+            clipX: line.clipX === true,
+            underlayText: true
+          }, ls !== 0 ? { letterSpacing: Math.round(ls * 1e3) / 1e3 } : {}), {
+            __docTop: r.top + view.scrollY
+          }));
+        }
+      }
+      node = walker.nextNode();
+    }
+    if (depth < 6) {
+      const scopeRoot = rootNode.nodeType === 9 ? rootNode.body : rootNode;
+      if (scopeRoot && scopeRoot.querySelectorAll) {
+        for (const host of Array.from(scopeRoot.querySelectorAll("*"))) {
+          const sr = host.shadowRoot;
+          if (sr) appendShadowOrNodeText(docOwner, sr, view, options, texts, counter, depth + 1);
+        }
+      }
+    }
+  }
+  function collectOverlayTexts(document2, options) {
+    const view = document2.defaultView;
+    const texts = [];
+    appendShadowOrNodeText(document2, document2.body, view, options, texts, { n: 0 }, 0);
+    return texts;
+  }
+  async function captureVisualCompleteDocument(document2, options = {}) {
+    var _a, _b, _c, _d, _e, _f;
+    const provider = options.trustedRasterProvider || getGlobalProvider();
+    if (!provider || typeof provider.captureViewport !== "function") {
+      throw new Error("TRUSTED_SURFACE_UNAVAILABLE");
+    }
+    const view = document2.defaultView;
+    if (!view || !document2.body) throw new Error("EMPTY_PAGE");
+    const strategy = options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document";
+    const interactionState = options.interactionState === "expand-all" ? "expand-all" : "visible";
+    const hCap = Number.isFinite(options.hCap) && options.hCap >= 64 ? Math.floor(options.hCap) : DEFAULT_H_CAP;
+    const pCap = Number.isFinite(options.maxPages) ? Math.max(1, Math.min(DEFAULT_P_CAP, Math.floor(options.maxPages))) : DEFAULT_P_CAP;
+    const wait = options.sleepMs || ((ms) => new Promise((resolve) => {
+      var _a2;
+      const t = setTimeout(resolve, ms);
+      (_a2 = t.unref) == null ? void 0 : _a2.call(t);
+    }));
+    const losses = [];
+    const warnings = [];
+    const loss = (entry) => losses.push(entry);
+    const freezeStyle = document2.createElement("style");
+    freezeStyle.setAttribute("data-pdf-blitzkrieg-freeze", "1");
+    freezeStyle.textContent = "*,*::before,*::after{animation-play-state:paused!important;transition:none!important}";
+    (document2.head || document2.documentElement).appendChild(freezeStyle);
+    const fixedRestores = [];
+    if (strategy === "document") {
+      for (const el of Array.from(document2.querySelectorAll("*")).slice(0, 3e3)) {
+        let cs;
+        try {
+          cs = view.getComputedStyle(el);
+        } catch (e) {
+          continue;
+        }
+        if (cs.position !== "fixed") continue;
+        const htmlEl = el;
+        if (!htmlEl.style) continue;
+        const r = htmlEl.getBoundingClientRect();
+        const oldPosition = htmlEl.style.position;
+        const oldTop = htmlEl.style.top;
+        const oldLeft = htmlEl.style.left;
+        htmlEl.style.position = "absolute";
+        htmlEl.style.top = `${r.top + view.scrollY}px`;
+        htmlEl.style.left = `${r.left + view.scrollX}px`;
+        fixedRestores.push(() => {
+          htmlEl.style.position = oldPosition;
+          htmlEl.style.top = oldTop;
+          htmlEl.style.left = oldLeft;
+        });
+      }
+    }
+    try {
+      if (interactionState === "expand-all") {
+        const details = Array.from(document2.querySelectorAll("details:not([open])")).slice(0, 500);
+        for (const d of details) d.open = true;
+        loss({ code: "INTERACTION_LIMIT_DOC", count: Math.max(1, details.length), bbox: null, mechanism: "M2", severity: "info", reason: `expand-all envelope opened ${details.length} closed <details> statically; JS click-driven tabs/accordions are not simulated` });
+      }
+      const vpCssH = Math.max(64, document2.documentElement.clientHeight || view.innerHeight || 800);
+      const cssWidth = Math.max(64, Math.min(8192, Math.floor(document2.documentElement.clientWidth || view.innerWidth || 390)));
+      if (strategy === "document") {
+        const step = Math.max(64, Math.floor(vpCssH * 0.8));
+        const maxSteps = Math.min(400, Math.ceil(hCap / step) + 64);
+        let lastDocHeight = Math.max(document2.documentElement.scrollHeight, document2.body.scrollHeight);
+        let stableBottomHits = 0;
+        for (let s = 1; s <= maxSteps; s++) {
+          if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+          const goalY = Math.min(hCap, s * step);
+          view.scrollTo(0, goalY);
+          await wait(20);
+          const newDocHeight = Math.max(document2.documentElement.scrollHeight, document2.body.scrollHeight);
+          const atBottom = view.scrollY + vpCssH >= newDocHeight - 2;
+          if (goalY >= hCap) break;
+          if (atBottom && newDocHeight <= lastDocHeight + 2) {
+            stableBottomHits++;
+            if (stableBottomHits >= 2) break;
+          } else {
+            stableBottomHits = 0;
+          }
+          lastDocHeight = newDocHeight;
+        }
+        view.scrollTo(0, 0);
+        await wait(20);
+      }
+      const docHeight = Math.ceil(Math.max(
+        document2.documentElement.scrollHeight,
+        document2.body.getBoundingClientRect().bottom + view.scrollY,
+        document2.body.scrollHeight
+      ));
+      const capturedCssHeight = Math.min(docHeight, hCap);
+      const contentHeightPt = options.contentHeightPt && options.contentHeightPt > 0 ? options.contentHeightPt : 499 * (options.contentRatio || 746 / 499);
+      const contentWidthPt = options.contentWidth && options.contentWidth > 0 ? options.contentWidth : 499;
+      const idealSliceCssHeight = cssWidth * (contentHeightPt / Math.max(1, contentWidthPt));
+      const frames = [];
+      const decoded = [];
+      const decodeFn = options.decodeFrame || ((dataUrl) => decodeImage(view, dataUrl));
+      if (strategy === "document") {
+        let y = 0;
+        while (y < capturedCssHeight - 0.5 && frames.length < 400) {
+          if ((_b = options.shouldCancel) == null ? void 0 : _b.call(options)) throw new Error("CANCELLED");
+          const targetScroll = Math.max(0, Math.min(y, capturedCssHeight - vpCssH));
+          view.scrollTo(0, targetScroll);
+          await wait(30);
+          const frame = await provider.captureViewport({ scrollX: 0, scrollY: targetScroll, width: cssWidth, height: Math.ceil(vpCssH) });
+          if (!frame || !frame.dataUrl || frame.width < 1 || frame.height < 1) throw new Error("TRUSTED_FRAME_INVALID");
+          const actualSy = Number.isFinite(frame.scrollY) ? frame.scrollY : targetScroll;
+          const vpH = frame.viewportHeight || frame.height / (frame.width / (frame.viewportWidth || cssWidth));
+          const effHeight = Math.min(vpH, capturedCssHeight - actualSy);
+          if (effHeight <= 0) break;
+          frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: effHeight }));
+          decoded.push(await decodeFn(frame.dataUrl));
+          const nextY = actualSy + effHeight;
+          if (nextY <= y + 0.5) break;
+          y = nextY;
+        }
+        view.scrollTo(0, 0);
+      } else {
+        const vpH = vpCssH;
+        for (let y = 0; y < capturedCssHeight - 0.5 && frames.length < pCap; y += vpH) {
+          if ((_c = options.shouldCancel) == null ? void 0 : _c.call(options)) throw new Error("CANCELLED");
+          view.scrollTo(0, y);
+          await wait(30);
+          const frame = await provider.captureViewport({ scrollX: 0, scrollY: y, width: cssWidth, height: Math.ceil(vpH) });
+          const actualSy = Number.isFinite(frame.scrollY) ? frame.scrollY : y;
+          const effHeight = Math.min(vpH, capturedCssHeight - actualSy);
+          frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: effHeight }));
+          decoded.push(await decodeFn(frame.dataUrl));
+        }
+        view.scrollTo(0, 0);
+      }
+      if (!frames.length) throw new Error("TRUSTED_FRAME_EMPTY");
+      const firstScale = frames[0].viewportWidth > 0 ? frames[0].width / frames[0].viewportWidth : 1;
+      const pagePixelWidth = Math.max(1, Math.round(cssWidth * firstScale));
+      const blankCanvas = document2.createElement("canvas");
+      const stripHeight = Math.max(1, Math.min(32e3, Math.ceil(capturedCssHeight)));
+      blankCanvas.width = 32;
+      blankCanvas.height = stripHeight;
+      let blankFlags = new Uint8Array(stripHeight);
+      try {
+        const bctx = blankCanvas.getContext("2d");
+        if (bctx) {
+          bctx.fillStyle = "#ffffff";
+          bctx.fillRect(0, 0, blankCanvas.width, blankCanvas.height);
+          for (let i = 0; i < frames.length; i++) {
+            const f = frames[i], img = decoded[i];
+            if (!img) continue;
+            bctx.drawImage(img, 0, 0, f.width, f.height, 0, Math.round(f.scrollY), 32, Math.max(1, Math.round(f.viewportHeight)));
+          }
+          blankFlags = sampleBlankRows(blankCanvas);
+        }
+      } catch (e) {
+      }
+      const isBlankSourceRow = (srcRow) => {
+        const y = Math.floor(srcRow);
+        return y >= 0 && y < blankFlags.length ? blankFlags[y] === 1 : false;
+      };
+      let slicesPlan;
+      if (strategy === "viewport-sequence") {
+        slicesPlan = frames.map((f) => ({ top: f.scrollY, height: f.viewportHeight, forced: false }));
+      } else {
+        const maxPagePt = Math.min(MAX_PAGE_PT, options.maxPageHeightPt && options.maxPageHeightPt > 0 ? options.maxPageHeightPt : MAX_PAGE_PT);
+        const scalePtPerCss = contentWidthPt / cssWidth;
+        const maxSliceCssByPage = maxPagePt * 0.999 / Math.max(0.01, scalePtPerCss);
+        const sliceCssLimit = Math.max(16, Math.min(idealSliceCssHeight, maxSliceCssByPage));
+        slicesPlan = planRasterSlices(capturedCssHeight, sliceCssLimit, isBlankSourceRow).slices;
+      }
+      const finalDocHeight = Math.ceil(Math.max(
+        document2.documentElement.scrollHeight,
+        document2.body.scrollHeight,
+        document2.body.getBoundingClientRect().bottom + view.scrollY
+      ));
+      const totalObservedDocHeight = Math.max(docHeight, finalDocHeight, 1);
+      const pCapTruncated = slicesPlan.length > pCap;
+      let truncatedByCap = capturedCssHeight < totalObservedDocHeight - 0.5 || pCapTruncated;
+      if (pCapTruncated) {
+        slicesPlan = slicesPlan.slice(0, pCap);
+      }
+      const lastSlice = slicesPlan[slicesPlan.length - 1];
+      const lastEnd = lastSlice ? lastSlice.top + lastSlice.height : 0;
+      const effectiveHeightCss = Math.max(1, Math.min(capturedCssHeight, lastEnd > 0 ? lastEnd : capturedCssHeight));
+      if (effectiveHeightCss < totalObservedDocHeight - 0.5) truncatedByCap = true;
+      const stopReason = !truncatedByCap ? "complete" : effectiveHeightCss >= hCap - 0.5 ? "h-cap" : pCapTruncated ? "p-cap" : "budget";
+      if (truncatedByCap) {
+        const coveragePct = (Math.min(1, effectiveHeightCss / totalObservedDocHeight) * 100).toFixed(2);
+        loss({
+          code: "CONTENT_TRUNCATED",
+          count: 1,
+          bbox: null,
+          mechanism: "M5",
+          severity: "warn",
+          reason: `Visual-complete capture stopped at ${Math.round(effectiveHeightCss)}px of observed ${Math.round(totalObservedDocHeight)}px (coverage=${coveragePct}%, stopReason=${stopReason}, H_cap=${hCap}, pCap=${pCap})`
+        });
+        warnings.push(`\u9875\u9762\u5DF2\u6309\u5305\u7EDC\u622A\u65AD\uFF1A\u8986\u76D6 ${coveragePct}%\uFF08CONTENT_TRUNCATED\uFF0C\u539F\u56E0 ${stopReason}\uFF09`);
+      }
+      const imageFormat = options.imageFormat === "jpeg" ? "jpeg" : "png";
+      if (imageFormat === "jpeg") {
+        loss({ code: "LOSSY_ENCODING", count: 1, bbox: { x: 0, y: 0, width: cssWidth, height: Math.max(1, effectiveHeightCss) }, mechanism: "M10", severity: "degraded", reason: "Visual-complete pages encoded with JPEG lossy option; E_vis must use measured MAD/delta>8, never assumed lossless" });
+      }
+      if (fixedRestores.length) {
+        loss({ code: "ENVELOPE_POLICY_APPLIED", count: fixedRestores.length, bbox: null, mechanism: "M7", severity: "info", reason: `document envelope converted ${fixedRestores.length} fixed elements to in-flow absolute positions so fixed chrome is retained once` });
+      }
+      const overlayTexts = collectOverlayTexts(document2, options);
+      const overlayForms = collectLayoutFormFields(document2, options);
+      for (const item of overlayForms.unsupported) {
+        loss({ code: "UNSUPPORTED_INTERACTION", count: 1, bbox: item.bbox, mechanism: "M3", severity: "warn", reason: item.reason, category: "F5" });
+      }
+      const collectedLinks = collectStructuredLinks(document2, view, cssWidth, effectiveHeightCss, options);
+      const pseudoSlices = slicesPlan.map((s) => ({ top: s.top, height: s.height }));
+      const linkLayout = layoutStructuredLinks(collectedLinks.links, collectedLinks.destinations, pseudoSlices, cssWidth, options);
+      const headings = [];
+      for (const hEl of Array.from(document2.querySelectorAll("h1,h2,h3,h4,h5,h6")).slice(0, 2e3)) {
+        if (!visibleTextParent(hEl, view)) continue;
+        const r = hEl.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const title = cleanSingleLine(hEl.textContent || "", 300, "");
+        if (title) headings.push({ level: Number(hEl.tagName[1]), text: title, docY: r.top + view.scrollY });
+      }
+      const resources = {};
+      const pages = [];
+      let blankUniformSlices = 0;
+      const sliceCanvas = document2.createElement("canvas");
+      for (let i = 0; i < slicesPlan.length; i++) {
+        if ((_d = options.shouldCancel) == null ? void 0 : _d.call(options)) throw new Error("CANCELLED");
+        const s = slicesPlan[i];
+        if (s.top >= effectiveHeightCss - 0.01) break;
+        const sliceH = Math.round(Math.min(s.height, effectiveHeightCss - s.top) * 1e3) / 1e3;
+        if (sliceH <= 0.5) continue;
+        const pxH = Math.max(1, Math.round(sliceH * firstScale));
+        sliceCanvas.width = pagePixelWidth;
+        sliceCanvas.height = pxH;
+        const ctx = sliceCanvas.getContext("2d");
+        if (!ctx) throw new Error("TRUSTED_SURFACE_UNAVAILABLE");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
+        for (let fi = 0; fi < frames.length; fi++) {
+          const f = frames[fi];
+          const fEnd = f.scrollY + f.viewportHeight;
+          if (fEnd <= s.top + 1e-3 || f.scrollY >= s.top + sliceH - 1e-3) continue;
+          const overlapTop = Math.max(s.top, f.scrollY);
+          const overlapBottom = Math.min(s.top + sliceH, fEnd);
+          const srcYRatio = f.height > 0 ? f.height / Math.max(1e-3, f.viewportHeight) : 1;
+          const srcXRatio = f.width > 0 ? f.width / Math.max(1, f.viewportWidth || cssWidth) : firstScale;
+          const sy = Math.max(0, Math.round((overlapTop - f.scrollY) * srcYRatio));
+          const sh = Math.max(1, Math.min(f.height - sy, Math.round((overlapBottom - overlapTop) * srcYRatio)));
+          const dy = Math.round((overlapTop - s.top) * firstScale);
+          const dh = Math.max(1, Math.round((overlapBottom - overlapTop) * firstScale));
+          try {
+            ctx.drawImage(decoded[fi], 0, sy, Math.min(f.width, Math.round(cssWidth * srcXRatio)), sh, 0, dy, sliceCanvas.width, dh);
+          } catch (e) {
+          }
+        }
+        let sliceStd = 0;
+        try {
+          const data = ctx.getImageData(0, 0, sliceCanvas.width, sliceCanvas.height).data;
+          let sum = 0, sumSq = 0, n = 0;
+          for (let p = 0; p < data.length; p += 64) {
+            const luma = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
+            sum += luma;
+            sumSq += luma * luma;
+            n++;
+          }
+          const mean = n ? sum / n : 0;
+          sliceStd = n ? Math.sqrt(Math.max(0, sumSq / n - mean * mean)) : 0;
+          if (sliceStd < 1) blankUniformSlices++;
+        } catch (e) {
+        }
+        const dataUrl = imageFormat === "jpeg" ? sliceCanvas.toDataURL("image/jpeg", options.jpegQuality || 0.85) : sliceCanvas.toDataURL("image/png");
+        const comma = dataUrl.indexOf(",");
+        const base642 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+        const ref = `img://raster-${i}`;
+        resources[ref] = { mime: imageFormat === "jpeg" ? "image/jpeg" : "image/png", data: base642 };
+        const underlay = [];
+        for (const t of overlayTexts) {
+          const docY = t.__docTop;
+          if (docY < s.top - 0.5 || docY >= s.top + sliceH - 0.5) continue;
+          const copy = __spreadValues({}, t);
+          delete copy.__docTop;
+          const localY = Math.max(0, docY - s.top);
+          const localH = Math.min(t.height, sliceH - localY);
+          if (localH < 1) continue;
+          copy.y = Math.round(localY * 1e3) / 1e3;
+          copy.height = Math.round(localH * 1e3) / 1e3;
+          underlay.push(copy);
+        }
+        const pageHeadings = [];
+        for (const h of headings) {
+          if (h.docY < s.top - 0.5 || h.docY >= s.top + sliceH) continue;
+          pageHeadings.push({ level: h.level, text: h.text, y: Math.round(Math.max(0, Math.min(sliceH, h.docY - s.top)) * 1e3) / 1e3 });
+        }
+        const formFields = [];
+        const usedFormNames = /* @__PURE__ */ new Set();
+        for (const item of overlayForms.items) {
+          if (item.docY < s.top - 0.5 || item.docY >= s.top + sliceH) continue;
+          let name = item.field.name;
+          let suffix = 2;
+          while (usedFormNames.has(name)) name = `${item.field.name.slice(0, 110)}__${suffix++}`;
+          usedFormNames.add(name);
+          const localY = Math.max(0, item.docY - s.top);
+          formFields.push(__spreadProps(__spreadValues({}, item.field), {
+            name,
+            rect: {
+              x: item.field.rect.x,
+              y: Math.round(localY * 1e3) / 1e3,
+              width: Math.min(item.field.rect.width, cssWidth),
+              height: Math.round(Math.max(0.5, Math.min(item.heightCss, sliceH - localY)) * 1e3) / 1e3
+            }
+          }));
+        }
+        if (s.forced && strategy !== "viewport-sequence") {
+          loss({
+            code: "FORCED_SPLIT",
+            count: 1,
+            bbox: { x: 0, y: Math.max(0, s.top), width: cssWidth, height: 1 },
+            mechanism: "M6",
+            severity: "warn",
+            sliceIndex: i,
+            reason: `Forced raster slice cut after ${Math.round(sliceH)}px because no blank row existed before page-height limit`
+          });
+        }
+        pages.push({ blocks: [{
+          type: "layout",
+          sourceWidth: cssWidth,
+          sourceHeight: sliceH,
+          elements: [
+            ...underlay,
+            { type: "image", ref, x: 0, y: 0, width: cssWidth, height: sliceH, role: "raster", fit: "fill", radius: 0 }
+          ],
+          links: linkLayout.links[i] || [],
+          destinations: linkLayout.destinations[i] || [],
+          headings: pageHeadings,
+          formFields
+        }] });
+        (_e = options.onProgress) == null ? void 0 : _e.call(options, i + 1, slicesPlan.length, "pages");
+      }
+      sliceCanvas.width = 1;
+      sliceCanvas.height = 1;
+      if (!pages.length) throw new Error("EMPTY_PAGE");
+      const coverageRatio = totalObservedDocHeight > 0 ? Math.min(1, effectiveHeightCss / totalObservedDocHeight) : 1;
+      const envelope = buildDefaultEnvelope({
+        strategy,
+        interactionState,
+        hCap,
+        pCap,
+        finalHeightPx: effectiveHeightCss,
+        coverageRatio,
+        stopReason,
+        frozen: true,
+        snapshotId: fingerprintText(`${strategy}|${interactionState}|${hCap}|${pCap}|${effectiveHeightCss}|${cssWidth}|${document2.title}`)
+      });
+      const finalLosses = finalizeLosses(losses);
+      const attestation = {
+        status: "NOT_RUN",
+        scope: "reference-raster",
+        referenceRasterizer: "",
+        dpi: 0,
+        mad: null,
+        deltaGt8Ratio: null,
+        textBboxCrossings: 0,
+        blankPages: blankUniformSlices,
+        blankFallbacksAccepted: 0,
+        notes: [
+          "Capture-side contract only: pixel MAD and delta>8 require external render-back harness measurement.",
+          `Fingerprint: ${computeContentFingerprint({ pages, resources, losses: finalLosses })}`
+        ]
+      };
+      return {
+        contract: {
+          contract: "pdf-blitzkrieg/page-content",
+          version: 4,
+          meta: {
+            title: document2.title.trim().slice(0, 300) || "Untitled",
+            sourceUrl: ((_f = document2.location) == null ? void 0 : _f.href) || "",
+            createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+            layout: "visual-complete",
+            captureMode: "visual-complete",
+            coverageClass: "U_ref",
+            trustedSurface: provider.surfaceKind,
+            envelope,
+            risk: options.riskRecord || { riskFeatures: [], promptShown: false, selectedMode: "visual-complete", choiceSource: "explicit-menu", limitationsPresented: false, semanticLimitCodes: [] }
+          },
+          pages,
+          resources,
+          losses: finalLosses,
+          attestation
+        },
+        images: [],
+        warnings
+      };
+    } finally {
+      for (let i = fixedRestores.length - 1; i >= 0; i--) {
+        try {
+          fixedRestores[i]();
+        } catch (e) {
+        }
+      }
+      view.scrollTo(0, 0);
+      if (freezeStyle.parentNode) freezeStyle.parentNode.removeChild(freezeStyle);
+    }
   }
 
   // src/print-options.ts
@@ -6439,7 +7782,7 @@ ${JSON.stringify(items)}`;
   }
 
   // src/main.ts
-  var SCRIPT_VERSION = "0.3.34";
+  var SCRIPT_VERSION = "0.4.0-rc.1";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
   var IMAGE_CONCURRENCY = 4;
@@ -6449,7 +7792,83 @@ ${JSON.stringify(items)}`;
   var menusRegistered = false;
   function layoutMode() {
     const saved = readValue("layoutMode", "structured");
-    return saved === "visual" || saved === "article" ? saved : "structured";
+    return saved === "article" || saved === "visual-complete" ? saved : "structured";
+  }
+  function defaultPromptModeChoice(assessment, currentMode) {
+    const globalPrompt = typeof prompt === "function" ? prompt.bind(globalThis) : null;
+    const windowPrompt = typeof window !== "undefined" && typeof window.prompt === "function" ? window.prompt.bind(window) : null;
+    const promptFn = globalPrompt || windowPrompt;
+    if (!promptFn) throw new Error("MODE_PROMPT_REQUIRED");
+    const defaultAnswer = currentMode === "article" ? "3" : currentMode === "visual-complete" ? "2" : "1";
+    const message = `${assessment.promptText}
+
+\u8BF7\u8F93\u5165 1 = \u8BED\u4E49\u6A21\u5F0F\uFF0C2 = \u89C6\u89C9\u5B8C\u5907\u6A21\u5F0F\uFF0C3 = \u6B63\u6587\u91CD\u6392\uFF08\u70B9\u53D6\u6D88\u5219\u4E0D\u751F\u6210\uFF09\uFF1A`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const raw = promptFn(message, defaultAnswer);
+      if (raw === void 0) throw new Error("MODE_PROMPT_REQUIRED");
+      if (raw === null) return null;
+      const value = String(raw).trim().toLowerCase();
+      if (value === "1" || value === "semantic") return { mode: "semantic" };
+      if (value === "2" || value === "visual-complete" || value === "visual") return { mode: "visual-complete" };
+      if (value === "3" || value === "article") return { mode: "article" };
+    }
+    throw new Error("MODE_PROMPT_INVALID");
+  }
+  function defaultNotifyLimitations(assessment, doc) {
+    var _a;
+    const d = doc || (typeof document !== "undefined" ? document : null);
+    const text = [
+      "\u4F60\u5DF2\u9009\u62E9\u8BED\u4E49\u6A21\u5F0F\u3002\u672C\u9875\u547D\u4E2D\u4E86\u9700\u8981\u89C6\u89C9\u4FDD\u771F\u6216\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\u7684\u7279\u5F81\uFF0C\u8BED\u4E49\u6A21\u5F0F\u7684\u8986\u76D6\u8303\u56F4\u4E0E\u9650\u5236\u5982\u4E0B\uFF1A",
+      ...assessment.features.map((f) => `- ${assessment.reasons[f] || f}`),
+      "",
+      "\u8BED\u4E49\u6A21\u5F0F\u53EA\u627F\u8BFA\u6587\u672C\u53EF\u641C\u3001\u94FE\u63A5\u53EF\u70B9\u3001\u6392\u7248\u51E0\u4F55\u4E0E losses \u8D26\u672C\uFF0C\u4E0D\u627F\u8BFA\u4E0E\u539F\u7F51\u9875\u50CF\u7D20\u4E00\u81F4\uFF1B",
+      "\u4E0D\u53EF\u5F97\u533A\u57DF\u6807\u4E3A OPAQUE_* \u6216\u663E\u5F0F\u964D\u7EA7\u5E76\u9010\u6761\u5199\u5165 losses \u8D26\u672C\u3002"
+    ].join("\n");
+    let shown = false;
+    try {
+      if (typeof alert === "function") {
+        alert(text);
+        shown = true;
+      }
+    } catch (e) {
+    }
+    if (!shown && (d == null ? void 0 : d.defaultView)) {
+      try {
+        if (typeof d.defaultView.alert === "function") {
+          d.defaultView.alert(text);
+          shown = true;
+        }
+      } catch (e) {
+      }
+    }
+    if (d && d.documentElement) {
+      try {
+        const panel = d.createElement("div");
+        panel.setAttribute("role", "status");
+        panel.setAttribute("data-blitzkrieg-limitations", "1");
+        panel.style.cssText = "position:fixed;left:12px;bottom:64px;max-width:min(90vw,520px);max-height:35vh;overflow:auto;z-index:2147483646;background:#17243b;color:#fff;padding:12px 14px;border-radius:10px;font:13px/1.5 system-ui;white-space:pre-wrap";
+        panel.textContent = text;
+        d.documentElement.appendChild(panel);
+        const timer = setTimeout(() => {
+          try {
+            panel.remove();
+          } catch (e) {
+          }
+        }, 12e3);
+        (_a = timer.unref) == null ? void 0 : _a.call(timer);
+        shown = true;
+      } catch (e) {
+      }
+    }
+    return shown;
+  }
+  function pushContractLoss(extracted, entry) {
+    extracted.contract.losses = finalizeLosses([...extracted.contract.losses || [], entry]);
+    if (extracted.contract.attestation) {
+      if (extracted.contract.attestation.scope !== "reference-raster") extracted.contract.attestation.status = "PARTIAL";
+    } else {
+      extracted.contract.attestation = { status: "PARTIAL", scope: "contract-geometry", referenceRasterizer: "", dpi: 0, mad: null, deltaGt8Ratio: null };
+    }
   }
   function token() {
     let value = readValue("token", "");
@@ -6531,17 +7950,44 @@ ${JSON.stringify(items)}`;
         }
         alert("\u5DF2\u5C1D\u8BD5\u62C9\u8D77 PDF Blitzkrieg App\u3002\u82E5\u672A\u81EA\u52A8\u6253\u5F00\uFF0C\u8BF7\u624B\u52A8\u6253\u5F00 App \u590D\u5236\u4EE4\u724C\uFF0C\u6216\u4F7F\u7528\u83DC\u5355\u300C\u8BBE\u7F6E\u672C\u5730\u6865\u4EE4\u724C\u300D\u7C98\u8D34\u3002");
       });
-      GM_registerMenuCommand("\u4F7F\u7528\u5143\u7D20\u4FDD\u771F\u5E03\u5C40\uFF08\u9ED8\u8BA4\uFF09", () => {
+      GM_registerMenuCommand("\u8BED\u4E49\u6A21\u5F0F\uFF08\u6587\u672C\u53EF\u9009/\u94FE\u63A5\u53EF\u70B9\uFF0C\u9ED8\u8BA4\uFF09", () => {
         writeValue("layoutMode", "structured");
-        alert("\u5DF2\u9009\u62E9\u5143\u7D20\u4FDD\u771F\uFF1A\u6587\u672C\u3001\u56FE\u7247\u3001\u56FE\u6807\u548C\u5BB9\u5668\u6309\u539F\u987A\u5E8F\u72EC\u7ACB\u8F93\u51FA");
+        alert("\u5DF2\u9009\u62E9\u8BED\u4E49\u6A21\u5F0F\uFF1A\u6587\u672C\u53EF\u9009\u53EF\u641C\u3001\u94FE\u63A5\u53EF\u70B9\u3001\u6807\u9898\u751F\u6210\u4E66\u7B7E\u3001\u652F\u6301\u6587\u672C/\u590D\u9009/\u4E0B\u62C9\u8868\u5355\u57DF\uFF1B\u4E0D\u627F\u8BFA\u50CF\u7D20\u4E00\u81F4\u3002\u547D\u4E2D\u98CE\u9669\u7279\u5F81\u65F6\u4ECD\u4F1A\u5148\u63D0\u793A\u9650\u5236\u5E76\u7531\u4F60\u786E\u8BA4\u3002");
       });
-      GM_registerMenuCommand("\u4F7F\u7528\u6574\u9875\u5FEB\u7167\uFF08\u517C\u5BB9\u6A21\u5F0F\uFF09", () => {
-        writeValue("layoutMode", "visual");
-        alert("\u5DF2\u9009\u62E9\u6574\u9875\u5FEB\u7167\uFF1A\u4FDD\u7559\u5916\u89C2\uFF0C\u4F46\u9875\u9762\u4E3B\u4F53\u662F\u4F4D\u56FE\uFF0C\u4EC5\u5EFA\u8BAE\u517C\u5BB9\u590D\u6742\u9875\u9762\u65F6\u4F7F\u7528");
+      GM_registerMenuCommand("\u89C6\u89C9\u5B8C\u5907\u6A21\u5F0F\uFF08\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\uFF09", () => {
+        writeValue("layoutMode", "visual-complete");
+        alert("\u5DF2\u9009\u62E9\u89C6\u89C9\u5B8C\u5907\u6A21\u5F0F\uFF1A\u901A\u8FC7\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\u4FDD\u7559\u5408\u6210\u50CF\u7D20\u5E76\u53E0\u52A0\u53EF\u641C\u7D22\u6587\u5B57\u5C42\u3002\u9700\u8981\u6269\u5C55\u622A\u56FE\u6216\u8C03\u8BD5\u534F\u8BAE\u7B49\u53D7\u4FE1\u4EFB\u5165\u53E3\uFF1B\u7EAF\u6CB9\u7334\u9875\u9762\u6CA1\u6709\u53D7\u4FE1\u4EFB\u9762\u65F6\u4F1A\u660E\u786E\u63D0\u793A\u4E0D\u53EF\u7528\uFF0C\u4E0D\u4F1A\u7528 SVG \u514B\u9686\u5192\u5145\u3002");
       });
-      GM_registerMenuCommand("\u4F7F\u7528\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", () => {
+      GM_registerMenuCommand("\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", () => {
         writeValue("layoutMode", "article");
-        alert("\u5DF2\u9009\u62E9\u6B63\u6587\u91CD\u6392\uFF1A\u9002\u5408\u6587\u7AE0\u9605\u8BFB\uFF0C\u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40");
+        alert("\u5DF2\u9009\u62E9\u6B63\u6587\u91CD\u6392\uFF1A\u9002\u5408\u6587\u7AE0\u9605\u8BFB\uFF0C\u91CD\u6392\u4E3A\u6807\u9898/\u6BB5\u843D/\u8868\u683C\uFF0C\u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40");
+      });
+      GM_registerMenuCommand("\u5305\u7EDC\u7B56\u7565\uFF08document \u9ED8\u8BA4\uFF0Fviewport-sequence\uFF09", () => {
+        const ans = prompt("\u9009\u62E9\u5305\u7EDC\u7B56\u7565\uFF1A\n1 = document\uFF08\u9ED8\u8BA4\u7A33\u5065\uFF1A\u6EDA\u52A8\u61D2\u52A0\u8F7D\u56DE\u9876\u3001fixed \u53EA\u7559\u4E00\u4EFD\u3001H_cap=20000px \u6216 200 \u9875\uFF09\n2 = viewport-sequence\uFF08\u9010\u5C4F\u89C6\u53E3\u7B56\u7565\uFF0C\u56FA\u5B9A\u5C42\u6309\u5C4F\u5448\u73B0\uFF09", readValue("envelopeStrategy", "document") === "viewport-sequence" ? "2" : "1");
+        if (ans === null) return;
+        const v = ans.trim().toLowerCase();
+        if (v === "1" || v === "document") {
+          writeValue("envelopeStrategy", "document");
+          alert("\u5DF2\u9009\u62E9 document \u7A33\u5065\u5305\u7EDC");
+        } else if (v === "2" || v === "viewport-sequence") {
+          writeValue("envelopeStrategy", "viewport-sequence");
+          alert("\u5DF2\u9009\u62E9 viewport-sequence \u9010\u5C4F\u5305\u7EDC\uFF08\u7B56\u7565\u5DEE\u5F02\u4F1A\u5199\u5165\u5305\u7EDC\u5B57\u6BB5\u4E0E\u8D26\u672C\uFF09");
+        } else alert("\u8F93\u5165\u65E0\u6548\uFF0C\u672A\u4FEE\u6539\u5305\u7EDC\u7B56\u7565");
+      });
+      GM_registerMenuCommand("\u53EF\u89C1\u6001\u7B56\u7565\uFF08visible \u81EA\u7136\u53EF\u89C1\uFF0Fexpand-all \u5C55\u5F00\u9759\u6001\u6298\u53E0\uFF09", () => {
+        const ans = prompt("\u9009\u62E9\u53EF\u89C1\u6001\u7B56\u7565\uFF08Q4\uFF09\uFF1A\n1 = visible\uFF08\u9ED8\u8BA4\u4FDD\u5B58\u5F53\u524D\u81EA\u7136\u53EF\u89C1\u6001\uFF0C\u4E0D\u6A21\u62DF hover/focus/\u70B9\u51FB\uFF09\n2 = expand-all\uFF08\u9759\u6001\u5C55\u5F00 <details> \u7B49\u6298\u53E0\u5757\u5E76\u8BB0\u5305\u7EDC\u8D26\u672C\uFF1BJS \u9A71\u52A8\u7684 Tab/\u6298\u53E0\u4E0D\u6267\u884C\uFF09", readValue("interactionState", "visible") === "expand-all" ? "2" : "1");
+        if (ans === null) return;
+        const v = ans.trim().toLowerCase();
+        if (v === "1" || v === "visible") {
+          writeValue("interactionState", "visible");
+          alert("\u5DF2\u9009\u62E9\u5F53\u524D\u81EA\u7136\u53EF\u89C1\u6001\uFF08\u9ED8\u8BA4\u7A33\u5065\uFF09");
+        } else if (v === "2" || v === "expand-all") {
+          writeValue("interactionState", "expand-all");
+          alert("\u5DF2\u9009\u62E9\u5C55\u5F00\u5168\u90E8\u9759\u6001\u6298\u53E0\u5165\u53E3\uFF08\u4EC5\u9650\u9759\u6001\u89C4\u5219\uFF0C\u4E0D\u6267\u884C\u7F51\u9875\u811A\u672C\u4EA4\u4E92\uFF09");
+        } else alert("\u8F93\u5165\u65E0\u6548\uFF0C\u672A\u4FEE\u6539\u53EF\u89C1\u6001\u7B56\u7565");
+      });
+      GM_registerMenuCommand("\u5E7F\u8272\u57DF\uFF0FICC \u8272\u5F69\u7B56\u7565\u8BF4\u660E", () => {
+        alert("\u9ED8\u8BA4\u8272\u5F69\u7B56\u7565\uFF08Q7\uFF09\uFF1A\u7EDF\u4E00\u6309 sRGB \u8F93\u51FA\uFF08\u63A2\u9488 6/6 \u53E3\u5F84\uFF09\uFF0C\u68C0\u6D4B\u5230 display-p3/rec2020 \u65F6\u63D0\u793A\u5E76\u5728 losses \u4E2D\u843D L2 \u5BBD\u8272\u57DF\u8D26\u672C\uFF08WIDE_GAMUT_L2\uFF09\u3002\n\n\u5E7F\u8272\u57DF/ICC \u6355\u83B7\u5165\u53E3\u5F53\u524D\u672A\u5F00\u653E\uFF1A\u6309 Q7 \u62CD\u677F\uFF0C\u5FC5\u987B\u7B49\u76EE\u6807\u771F\u673A\u4E0E\u76EE\u6807\u9605\u8BFB\u5668\u9A8C\u8BC1\u901A\u8FC7\uFF08\u5F53\u524D\u8BBE\u5907\u77E9\u9635\u4E3A NOT_RUN\uFF09\u540E\u624D\u5F00\u653E\uFF0C\u672C\u83DC\u5355\u4E0D\u4F1A\u9759\u9ED8\u542F\u7528\u672A\u7ECF\u8BC1\u5B9E\u7684\u80FD\u529B\u3002");
       });
       GM_registerMenuCommand("\u6253\u5370\u9009\u9879\uFF08\u7EB8\u5F20\uFF0F\u65B9\u5411\uFF0F\u8FB9\u8DDD\uFF0F\u9875\u8303\u56F4\uFF09", () => {
         const paperInput = prompt("\u7EB8\u5F20\uFF1Aa4 \u6216 letter", readValue("printPaper", DEFAULT_PAPER));
@@ -6609,7 +8055,7 @@ ${JSON.stringify(items)}`;
       this.authToken = "";
       this.postAttempted = false;
       this.cancelController = null;
-      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m;
+      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
       this.transport = {
         findBridge: (_b = (_a = deps.transport) == null ? void 0 : _a.findBridge) != null ? _b : findBridge,
         jsonRequest: (_d = (_c = deps.transport) == null ? void 0 : _c.jsonRequest) != null ? _d : jsonRequest
@@ -6623,6 +8069,15 @@ ${JSON.stringify(items)}`;
       this.captureVisualFn = (_k = deps.captureVisualDocument) != null ? _k : captureVisualDocument;
       this.preparePageFn = (_l = deps.preparePage) != null ? _l : preparePage;
       this.openAppFn = (_m = deps.openBridgeApp) != null ? _m : (() => openBridgeApp(false));
+      this.detectRisksFn = (_n = deps.detectRisks) != null ? _n : detectCaptureRisks;
+      this.chooseModeFn = deps.chooseMode;
+      this.notifyLimitationsFn = (_o = deps.notifyLimitations) != null ? _o : ((a) => defaultNotifyLimitations(a, document));
+      this.captureTrustedRasterFn = (_p = deps.captureTrustedRaster) != null ? _p : captureVisualCompleteDocument;
+      this.trustedRasterProvider = deps.trustedRasterProvider;
+      this.rasterImageFormat = (_q = deps.rasterImageFormat) != null ? _q : "png";
+      this.allowArticleFallbackOnError = deps.allowArticleFallbackOnError === true;
+      this.benchmarkExplicitChoice = deps.benchmarkExplicitChoice === true;
+      this.explicitModeChoice = deps.explicitModeChoice;
     }
     status(text) {
       this.button.textContent = text;
@@ -6722,7 +8177,19 @@ ${JSON.stringify(items)}`;
             const print = printOptionsFromStorage(readValue);
             const geometry = computeContentGeometry(print);
             const ratio = geometry.contentRatio;
+            const envelopeStrategy = readValue("envelopeStrategy", "document") === "viewport-sequence" ? "viewport-sequence" : "document";
+            const interactionState = readValue("interactionState", "visible") === "expand-all" ? "expand-all" : "visible";
+            let activeRiskRecord = {
+              riskFeatures: [],
+              promptShown: false,
+              selectedMode: "semantic",
+              choiceSource: "default-no-risk",
+              limitationsPresented: false,
+              semanticLimitCodes: []
+            };
             const attachPrint = (extracted) => {
+              var _a2;
+              extracted.contract.version = 4;
               extracted.contract.meta.print = {
                 paper: print.paper,
                 orientation: print.orientation,
@@ -6730,51 +8197,126 @@ ${JSON.stringify(items)}`;
                 pageRange: print.pageRange
               };
               extracted.contract.meta.scriptVersion = SCRIPT_VERSION;
+              extracted.contract.meta.sourceUrl = safeSourceUrl(extracted.contract.meta.sourceUrl || ((_a2 = document.location) == null ? void 0 : _a2.href) || "");
+              extracted.contract.meta.risk = activeRiskRecord;
+              extracted.contract.meta.envelope = buildDefaultEnvelope(__spreadProps(__spreadValues({}, extracted.contract.meta.envelope || {}), {
+                strategy: envelopeStrategy,
+                interactionState
+              }));
               if (preparationWarnings.length) extracted.warnings.push(...preparationWarnings);
               return extracted;
             };
-            if (layoutMode() === "article") {
+            const assessment = this.detectRisksFn(document);
+            let chosenMode;
+            let promptShown = false;
+            let choiceSource = "default-no-risk";
+            let decisionLimitations = false;
+            const explicit = this.explicitModeChoice;
+            if (explicit) {
+              const resolved = typeof explicit === "function" ? explicit() : explicit;
+              if (!resolved) throw new Error("CANCELLED");
+              chosenMode = resolved.mode;
+              decisionLimitations = Boolean(resolved.limitationsPresented);
+              promptShown = true;
+              choiceSource = "benchmark-explicit";
+            } else if (assessment.risky) {
+              let decision = null;
+              if (this.chooseModeFn) {
+                decision = await this.chooseModeFn(assessment, layoutMode());
+                promptShown = true;
+                choiceSource = this.benchmarkExplicitChoice ? "benchmark-explicit" : "user";
+              } else {
+                decision = defaultPromptModeChoice(assessment, layoutMode());
+                promptShown = true;
+                choiceSource = "user";
+              }
+              if (!decision) throw new Error("CANCELLED");
+              chosenMode = decision.mode;
+              decisionLimitations = Boolean(decision.limitationsPresented);
+            } else {
+              const current = layoutMode();
+              chosenMode = current === "article" ? "article" : current === "visual-complete" ? "visual-complete" : "semantic";
+              choiceSource = current === "structured" ? "default-no-risk" : "explicit-menu";
+            }
+            let limitationsPresented = false;
+            if (assessment.risky && chosenMode === "semantic") {
+              limitationsPresented = decisionLimitations || this.notifyLimitationsFn(assessment);
+              if (!limitationsPresented) throw new Error("MODE_LIMITATIONS_NOT_SHOWN");
+            }
+            activeRiskRecord = buildModeRiskRecord(assessment, chosenMode, promptShown, choiceSource, limitationsPresented);
+            if (chosenMode === "article") {
               this.status("\u6B63\u5728\u91CD\u6392\u6B63\u6587\u2026");
               const extracted = this.extractDocumentFn(document);
               if (!extracted.contract.pages.some((page) => page.blocks.length > 0)) throw new Error("EMPTY_PAGE");
               return attachPrint(extracted);
             }
-            const mode = layoutMode();
-            this.status(mode === "structured" ? "\u6B63\u5728\u63D0\u53D6\u72EC\u7ACB\u7F51\u9875\u5143\u7D20\u2026" : "\u6B63\u5728\u4FDD\u7559\u6574\u9875\u89C6\u89C9\u5FEB\u7167\u2026");
-            try {
-              if (mode === "structured") {
-                const structured = await this.captureStructuredFn(document, {
-                  shouldCancel,
-                  signal: cancelSignal,
-                  onProgress: (completed, total) => {
-                    if (this.running && total > 0) this.status(`\u5904\u7406\u72EC\u7ACB\u56FE\u6807\u4E0E\u5C40\u90E8\u5185\u5BB9 ${completed}/${total}\u2026`);
-                  },
-                  contentRatio: ratio
-                });
-                if (!structured.contract.pages.length) throw new Error("EMPTY_PAGE");
-                return attachPrint(structured);
-              }
-              const visual = await this.captureVisualFn(document, {
+            if (chosenMode === "visual-complete") {
+              this.status("\u6B63\u5728\u901A\u8FC7\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\u6355\u83B7\u89C6\u89C9\u5B8C\u5907\u9875\u9762\u2026");
+              const visual = await this.captureTrustedRasterFn(document, __spreadValues({
                 shouldCancel,
                 signal: cancelSignal,
                 onProgress: (completed, total, phase) => {
-                  if (!this.running) return;
-                  this.status(phase === "resources" ? `\u5185\u8054\u89C6\u89C9\u8D44\u6E90 ${completed}/${total}\u2026` : `\u6E32\u67D3\u7F51\u9875\u5207\u7247 ${completed}/${total}\u2026`);
+                  if (!this.running || total <= 0) return;
+                  this.status(phase === "resources" ? `\u53D7\u4FE1\u4EFB\u6805\u683C\u8D44\u6E90 ${completed}/${total}\u2026` : `\u53D7\u4FE1\u4EFB\u6805\u683C\u5207\u7247 ${completed}/${total}\u2026`);
                 },
                 contentRatio: ratio,
-                contentWidth: geometry.contentWidth
-              });
+                contentWidth: geometry.contentWidth,
+                contentHeightPt: geometry.contentHeight,
+                envelopeStrategy,
+                interactionState,
+                imageFormat: this.rasterImageFormat,
+                riskRecord: activeRiskRecord
+              }, this.trustedRasterProvider ? { trustedRasterProvider: this.trustedRasterProvider } : {}));
               if (!visual.contract.pages.length) throw new Error("EMPTY_PAGE");
               return attachPrint(visual);
+            }
+            this.status(assessment.risky ? "\u6B63\u5728\u6309\u4F60\u9009\u62E9\u7684\u8BED\u4E49\u6A21\u5F0F\u63D0\u53D6\uFF08\u9650\u5236\u5DF2\u5C55\u793A\u5E76\u8BB0\u5E10\uFF09\u2026" : "\u6B63\u5728\u63D0\u53D6\u72EC\u7ACB\u7F51\u9875\u5143\u7D20\u2026");
+            try {
+              const structured = await this.captureStructuredFn(document, {
+                shouldCancel,
+                signal: cancelSignal,
+                onProgress: (completed, total) => {
+                  if (this.running && total > 0) this.status(`\u5904\u7406\u72EC\u7ACB\u56FE\u6807\u4E0E\u5C40\u90E8\u5185\u5BB9 ${completed}/${total}\u2026`);
+                },
+                contentRatio: ratio,
+                envelopeStrategy,
+                interactionState,
+                riskRecord: activeRiskRecord
+              });
+              if (!structured.contract.pages.length) throw new Error("EMPTY_PAGE");
+              if (assessment.risky) {
+                pushContractLoss(structured, {
+                  code: "MODE_SEMANTIC_LIMIT",
+                  count: 1,
+                  bbox: null,
+                  mechanism: "M1",
+                  severity: "warn",
+                  category: "F1",
+                  reason: `User explicitly chose semantic mode after semantic-mode limitations were presented for: ${assessment.features.join(", ")}`
+                });
+              }
+              return attachPrint(structured);
             } catch (error) {
               const code = error instanceof Error ? error.message : "STRUCTURED_RENDER_FAILED";
-              if (code === "CANCELLED" || code === "PAGE_TIMEOUT") throw error;
-              console.warn(`PDF Blitzkrieg ${mode} capture failed; using article fallback`, error);
-              this.status(mode === "structured" ? "\u5143\u7D20\u63D0\u53D6\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026" : "\u89C6\u89C9\u5FEB\u7167\u4E0D\u53EF\u7528\uFF0C\u6B63\u5728\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026");
+              if (code === "CANCELLED" || code === "PAGE_TIMEOUT" || code === "TIMEOUT") throw error;
+              if (!this.allowArticleFallbackOnError) throw error;
+              this.status("\u5143\u7D20\u63D0\u53D6\u5931\u8D25\uFF0C\u6309\u663E\u5F0F\u914D\u7F6E\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\u2026");
               const fallback = this.extractDocumentFn(document);
-              fallback.warnings.unshift(mode === "structured" ? `\u5143\u7D20\u4FDD\u771F\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u5E03\u5C40` : `\u6574\u9875\u5FEB\u7167\u751F\u6210\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40`);
+              fallback.warnings.unshift(`\u5143\u7D20\u4FDD\u771F\u751F\u6210\u5931\u8D25\uFF08${cleanSingleLine(code, 80)}\uFF09\uFF0C\u5DF2\u6309\u663E\u5F0F\u914D\u7F6E\u964D\u7EA7\u4E3A\u6B63\u6587\u91CD\u6392\uFF08MODE_FALLBACK_EXPLICIT\uFF09\uFF1BPDF \u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u5E03\u5C40`);
               if (!fallback.contract.pages.some((page) => page.blocks.length > 0)) throw new Error("EMPTY_PAGE");
-              return attachPrint(fallback);
+              pushContractLoss(fallback, {
+                code: "MODE_FALLBACK_EXPLICIT",
+                count: 1,
+                bbox: null,
+                mechanism: "M3",
+                severity: "warn",
+                category: "F8",
+                reason: `Explicit allowArticleFallbackOnError=true enabled article fallback after semantic capture failed (${cleanSingleLine(code, 80)})`
+              });
+              const out = attachPrint(fallback);
+              out.contract.meta.risk = activeRiskRecord;
+              out.contract.meta.captureMode = "article";
+              return out;
             }
           })(),
           new Promise((_, reject) => {
@@ -6802,10 +8344,10 @@ ${JSON.stringify(items)}`;
           this.status(`\u5904\u7406\u56FE\u7247 ${Math.min(completed + 1, extracted.images.length)}/${extracted.images.length}\u2026`);
           try {
             let resource = await this.imageResourceFn(image, __spreadValues({
-              allowBrowserFormats: extracted.contract.version >= 2
+              allowBrowserFormats: extracted.contract.version === 4
             }, this.cancelController ? { signal: this.cancelController.signal } : {}));
             this.checkpoint();
-            if (extracted.contract.version >= 2) {
+            if (extracted.contract.version === 4) {
               resource = await this.normalizeImageFn(document, resource, this.cancelController ? { signal: this.cancelController.signal } : {});
             }
             this.checkpoint();
@@ -6814,7 +8356,18 @@ ${JSON.stringify(items)}`;
             extracted.contract.resources[image.ref] = resource;
           } catch (error) {
             if (this.cancelRequested || error instanceof Error && ["CANCELLED", "TOO_LARGE"].includes(error.message)) throw error;
-            extracted.warnings.push(`\u5DF2\u8DF3\u8FC7\u56FE\u7247 ${image.ref}`);
+            extracted.warnings.push(`\u5DF2\u8DF3\u8FC7\u56FE\u7247 ${image.ref}\uFF08\u5DF2\u8BB0\u5165 losses \u8D26\u672C\uFF09`);
+            extracted.contract.losses = finalizeLosses([...extracted.contract.losses || [], {
+              code: "IMAGE_RESOURCE_SKIPPED",
+              count: 1,
+              bbox: null,
+              mechanism: "M4",
+              severity: "warn",
+              reason: "Image failed to load/normalize and was omitted instead of drawing a blank box"
+            }]);
+            if (extracted.contract.attestation && extracted.contract.attestation.status === "PASS") {
+              extracted.contract.attestation.status = "PARTIAL";
+            }
             for (const page of extracted.contract.pages) {
               page.blocks = page.blocks.map((block) => {
                 if (block.type === "layout" && Array.isArray(block.elements)) {
@@ -6953,7 +8506,7 @@ ${JSON.stringify(items)}`;
       const failedPages = Number(result.failedPages || 0);
       const warningCount = Number(((_a = result.warnings) == null ? void 0 : _a.length) || 0) + extracted.warnings.length + failedPages;
       this.button.style.background = warningCount ? "#a15c00" : "#18794e";
-      const layoutLabel = extracted.contract.meta.layout === "structured" ? "\u5143\u7D20\u4FDD\u771F" : extracted.contract.meta.layout === "visual" ? "\u6574\u9875\u5FEB\u7167" : "\u6B63\u6587\u91CD\u6392";
+      const layoutLabel = extracted.contract.meta.captureMode === "visual-complete" || extracted.contract.meta.layout === "visual-complete" ? "\u89C6\u89C9\u5B8C\u5907" : extracted.contract.meta.layout === "structured" ? "\u5143\u7D20\u4FDD\u771F" : extracted.contract.meta.layout === "visual" ? "\u89C6\u89C9\u514B\u9686\uFF08\u517C\u5BB9\uFF09" : "\u6B63\u6587\u91CD\u6392";
       const savedHint = result.outputUri && !downloaded ? " \xB7 \u5DF2\u4FDD\u5B58\u5230 \u4E0B\u8F7D/PDF Blitzkrieg" : "";
       this.status(warningCount ? `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${warningCount} \u6761\u8B66\u544A${savedHint}` : `${layoutLabel} PDF \u5DF2\u751F\u6210 \xB7 ${result.pages || 0} \u9875${savedHint}`);
       if (extracted.warnings.length) console.warn("PDF Blitzkrieg", extracted.warnings);
@@ -7065,6 +8618,16 @@ ${JSON.stringify(items)}`;
           return "\u63D0\u4EA4\u7ED3\u679C\u672A\u77E5\uFF0C\u8BF7\u5728 App \u68C0\u67E5\u4EFB\u52A1\uFF0C\u672A\u81EA\u52A8\u91CD\u53D1\u6216\u4E0B\u8F7D";
         case "BRIDGE_API_UNAVAILABLE":
           return "\u8BF7\u542F\u7528\u6CB9\u7334\u811A\u672C\u53CA GM \u8BF7\u6C42\u6743\u9650";
+        case "MODE_PROMPT_REQUIRED":
+          return "\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u5F39\u51FA\u6A21\u5F0F\u9009\u62E9\u63D0\u793A\uFF0C\u5DF2\u505C\u6B62\u751F\u6210\uFF08\u4E0D\u4F1A\u9759\u9ED8\u66FF\u4F60\u9009\u62E9\u6A21\u5F0F\uFF09";
+        case "MODE_PROMPT_INVALID":
+          return "\u6A21\u5F0F\u9009\u62E9\u8F93\u5165\u65E0\u6548\uFF0C\u5DF2\u505C\u6B62\u751F\u6210\uFF0C\u8BF7\u91CD\u65B0\u53D1\u8D77\u5E76\u9009\u62E9 1/2/3";
+        case "MODE_LIMITATIONS_NOT_SHOWN":
+          return "\u8BED\u4E49\u6A21\u5F0F\u9650\u5236\u8BF4\u660E\u672A\u80FD\u5C55\u793A\uFF0C\u5DF2\u505C\u6B62\u751F\u6210\uFF08\u4E0D\u4F1A\u5728\u672A\u8BF4\u660E\u9650\u5236\u65F6\u9759\u9ED8\u9009\u8BED\u4E49\uFF09";
+        case "TRUSTED_SURFACE_UNAVAILABLE":
+          return "\u5F53\u524D\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u6805\u683C\u622A\u56FE\u9762\uFF0C\u4E0D\u80FD\u627F\u8BFA U_ref \u89C6\u89C9\u539F\u6837\uFF1A\u8BF7\u5728\u6269\u5C55/\u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\u4F7F\u7528\uFF0C\u6216\u663E\u5F0F\u6539\u9009\u8BED\u4E49\u6A21\u5F0F";
+        case "UNSUPPORTED_CONTRACT_VERSION":
+          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.1 \u53CA\u4EE5\u4E0A";
         default:
           return `\u751F\u6210\u5931\u8D25\uFF1A${code.slice(0, 90)}`;
       }
