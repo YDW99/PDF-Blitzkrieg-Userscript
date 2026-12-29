@@ -381,7 +381,7 @@
     if (value === null || typeof value !== "object") return JSON.stringify(value);
     if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
     const obj = value;
-    const keys = Object.keys(obj).filter((k) => obj[k] !== void 0).sort();
+    const keys = Object.keys(obj).filter((k) => obj[k] !== void 0).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
     return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") + "}";
   }
   function computeContentFingerprint(contract) {
@@ -800,7 +800,13 @@
     }
     throw lastError;
   }
-  function extractDocument(document2, sourceUrl = ((_a) => (_a = document2.location) == null ? void 0 : _a.href)() || "") {
+  function computeArticleTruncationCounts(emitted, buffered, retained, droppedByBudget) {
+    const budgetDrops = Math.max(0, droppedByBudget);
+    const pageDrops = Math.max(0, buffered - retained);
+    const droppedTotal = budgetDrops + pageDrops;
+    return { droppedByBudget: budgetDrops, droppedByPageLimit: pageDrops, droppedTotal };
+  }
+  function extractDocument(document2, sourceUrl = ((_a) => (_a = document2.location) == null ? void 0 : _a.href)() || "", options) {
     var _a2, _b;
     hiddenCache = /* @__PURE__ */ new WeakMap();
     const root = selectArticle(document2);
@@ -923,19 +929,20 @@
       pages.push({ blocks: blocks.slice(start, start + MAX_ARTICLE_BLOCKS_PER_PAGE) });
     }
     const retained = pages.reduce((sum, page) => sum + page.blocks.length, 0);
-    if (retained < emitted || droppedByBudget > 0) {
+    const { droppedByBudget: budgetDrops, droppedByPageLimit, droppedTotal } = computeArticleTruncationCounts(emitted, blocks.length, retained, droppedByBudget);
+    if (retained < emitted || droppedTotal > 0) {
       warnings.push(`\u6B63\u6587\u8D85\u957F\u5DF2\u622A\u65AD\uFF1A\u539F\u751F\u9875\u6570/\u5757\u6570\u4E0A\u9650\u5185\u4FDD\u7559\u524D ${retained} \u4E2A\u5185\u5BB9\u5757\uFF08\u539F\u63D0\u53D6 ${emitted} \u5757\uFF09`);
     }
     const title = ((_b = (_a2 = root.querySelector("h1")) == null ? void 0 : _a2.textContent) == null ? void 0 : _b.trim()) || document2.title.trim() || "Untitled";
-    const truncated = retained < emitted || droppedByBudget > 0;
+    const truncated = retained < emitted || droppedTotal > 0;
     const losses = [];
     if (truncated) {
       losses.push({
         code: "CONTENT_TRUNCATED",
-        count: Math.max(1, droppedByBudget + Math.max(0, emitted - blocks.length)),
+        count: Math.max(1, droppedTotal),
         bbox: null,
         mechanism: "M5",
-        reason: `Article reflow truncated by native block budget: retained ${retained}/${emitted} blocks`,
+        reason: `Article reflow truncated by native budget: retained ${retained}/${emitted} blocks (${budgetDrops} dropped by total-block budget, ${droppedByPageLimit} by page budget)`,
         severity: "warn"
       });
     }
@@ -953,7 +960,10 @@
           captureMode: "article",
           coverageClass: "U_sem",
           envelope: buildDefaultEnvelope({
-            interactionState: "visible",
+            strategy: "document",
+            stickyMode: "in-flow",
+            fixedMode: "once-ledger",
+            interactionState: (options == null ? void 0 : options.interactionState) === "expand-all" ? "expand-all" : "visible",
             finalHeightPx: 0,
             coverageRatio: emitted > 0 ? Math.min(1, retained / emitted) : 1,
             stopReason: truncated ? "budget" : "complete",
@@ -2287,19 +2297,20 @@
     }
     return { slices: output, truncated };
   }
-  function planVisualSlices(width, height, boundaries, maxPages = MAX_VISUAL_PAGES, ratio = PDF_CONTENT_RATIO) {
+  function planVisualSlices(width, height, boundaries, maxPages = MAX_VISUAL_PAGES, ratio = PDF_CONTENT_RATIO, hCap) {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (!Number.isFinite(ratio) || ratio <= 0) throw new Error("EMPTY_PAGE");
     const numericLimit = Number.isFinite(maxPages) ? Math.floor(maxPages) : MAX_VISUAL_PAGES;
     const limit = Math.max(1, Math.min(MAX_VISUAL_PAGES, numericLimit));
+    const effectiveHeight = Number.isFinite(hCap) && hCap >= 64 ? Math.min(height, Math.floor(hCap)) : height;
     const idealHeight = width * ratio;
-    const sorted = Array.from(new Set(boundaries.filter((value) => Number.isFinite(value) && value > 0 && value < height).map((value) => Math.round(value)))).sort((a, b) => a - b);
+    const sorted = Array.from(new Set(boundaries.filter((value) => Number.isFinite(value) && value > 0 && value < effectiveHeight).map((value) => Math.round(value)))).sort((a, b) => a - b);
     const slices = [];
     let top = 0;
     let cursor = 0;
-    while (top < height - 1 && slices.length < limit) {
-      const remaining = height - top;
-      let end = height;
+    while (top < effectiveHeight - 1 && slices.length < limit) {
+      const remaining = effectiveHeight - top;
+      let end = effectiveHeight;
       if (remaining > idealHeight * 1.08) {
         const ideal = top + idealHeight;
         const minimum = top + idealHeight * 0.55;
@@ -2308,7 +2319,7 @@
         let bestDistance = Number.POSITIVE_INFINITY;
         for (let index = cursor; index < sorted.length && sorted[index] <= ideal; index++) {
           const candidate = sorted[index];
-          if (candidate < minimum || height - candidate < 8) continue;
+          if (candidate < minimum || effectiveHeight - candidate < 8) continue;
           const distance = ideal - candidate;
           if (distance < bestDistance) {
             best = candidate;
@@ -2316,12 +2327,12 @@
           }
         }
         end = best != null ? best : ideal;
-        if (height - end < 8) end = height;
+        if (effectiveHeight - end < 8) end = effectiveHeight;
       }
       if (end > top) slices.push({ top, height: end - top });
       top = end;
     }
-    return { slices, truncated: top < height - 1 };
+    return { slices, truncated: effectiveHeight < height - 1 || top < effectiveHeight - 1 };
   }
   function boundariesOf(document2, width, ratio = PDF_CONTENT_RATIO, options) {
     const view = document2.defaultView;
@@ -3201,10 +3212,10 @@
     if (width < 16 || height < 1) throw new Error("EMPTY_PAGE");
     if (width > 8192 || height > 2e6) throw new Error("TOO_LARGE");
     checkpoint(options);
-    const plan = planVisualSlices(width, height, boundariesOf(document2, width, options.contentRatio, options), options.maxPages, options.contentRatio);
+    const hCap = Number.isFinite(options.hCap) && options.hCap >= 64 ? Math.floor(options.hCap) : 2e4;
+    const plan = planVisualSlices(width, height, boundariesOf(document2, width, options.contentRatio, options), options.maxPages, options.contentRatio, hCap);
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
     const warnings = [];
-    if (plan.truncated) warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u89C6\u89C9\u5FEB\u7167\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
     const collectedText = collectVisualText(document2, options);
     const visualText = layoutVisualTextRuns(collectedText.runs, plan.slices, width);
     if (collectedText.truncated || visualText.truncated) {
@@ -3262,9 +3273,21 @@
     if (!nonBlank && (document2.body.textContent || "").trim()) throw new Error("VISUAL_RENDER_FAILED");
     const lastSlice = plan.slices[plan.slices.length - 1];
     const capturedHeight = lastSlice ? Math.min(height, lastSlice.top + lastSlice.height) : 0;
+    const hCapTruncated = height > hCap && capturedHeight >= Math.min(height, hCap) - 1;
+    if (plan.truncated) {
+      if (hCapTruncated) warnings.push(`\u9875\u9762\u5DF2\u6309 H_cap \u622A\u65AD\uFF08CONTENT_TRUNCATED\uFF09\uFF1A\u4EC5\u6355\u83B7\u524D ${Math.round(capturedHeight)}px / ${Math.round(height)}px\uFF08H_cap=${hCap}px\uFF09`);
+      else warnings.push("\u9875\u9762\u8FC7\u957F\uFF0C\u89C6\u89C9\u5FEB\u7167\u5DF2\u8FBE\u5230\u9875\u6570\u4E0A\u9650");
+    }
     const losses = [];
     if (plan.truncated) {
-      losses.push({ code: "CONTENT_TRUNCATED", count: 1, bbox: null, mechanism: "M5", reason: "Legacy visual-clone slice plan reached page limit" });
+      losses.push({
+        code: "CONTENT_TRUNCATED",
+        count: 1,
+        bbox: null,
+        mechanism: "M5",
+        severity: "warn",
+        reason: hCapTruncated ? `Legacy visual-clone slice plan stopped at H_cap=${hCap}px (captured ${Math.round(capturedHeight)}px of ${Math.round(height)}px)` : "Legacy visual-clone slice plan reached page limit"
+      });
     }
     return {
       contract: {
@@ -3286,11 +3309,11 @@
             animationFreeze: true,
             stickyMode: options.envelopeStrategy === "viewport-sequence" ? "viewport" : "in-flow",
             fixedMode: options.envelopeStrategy === "viewport-sequence" ? "per-viewport" : "once-ledger",
-            hCap: options.hCap && options.hCap >= 64 ? options.hCap : 2e4,
+            hCap,
             pCap: options.maxPages && options.maxPages > 0 ? Math.min(200, Math.floor(options.maxPages)) : 200,
             finalHeightPx: capturedHeight,
             coverageRatio: height > 0 ? Math.min(1, capturedHeight / height) : 1,
-            stopReason: plan.truncated ? "p-cap" : "complete",
+            stopReason: plan.truncated ? hCapTruncated ? "h-cap" : "p-cap" : "complete",
             frozen: true,
             snapshotId: `clone-${Math.round(width)}-${Math.round(capturedHeight)}-${plan.slices.length}`
           }
@@ -3338,11 +3361,9 @@
     return /[\uD800-\uDBFF]$/.test(sliced) ? sliced.slice(0, -1) : sliced;
   }
   var SPLITTABLE_SOFT_SPAN_RATIO = 0.42;
-  var ELASTIC_FALLBACK_OVERFLOW_RATIO = 0.14;
-  var FINAL_SLICE_OVERFLOW_RATIO = 0.14;
   function planStructuredSlices(sourceHeight, idealHeight, boundaries, maxPages = MAX_STRUCTURED_PAGES, protectedSpans = [], options = {}) {
     var _a;
-    if (!Number.isFinite(sourceHeight) || sourceHeight < 1) return { slices: [], truncated: false, linesCut: 0 };
+    if (!Number.isFinite(sourceHeight) || sourceHeight < 1) return { slices: [], truncated: false, linesCut: 0, forcedCuts: [] };
     if (!Number.isFinite(idealHeight) || idealHeight <= 0) throw new Error("EMPTY_PAGE");
     const limit = Number.isFinite(maxPages) ? Math.max(1, Math.min(MAX_STRUCTURED_PAGES, Math.floor(maxPages))) : MAX_STRUCTURED_PAGES;
     const check = () => {
@@ -3419,28 +3440,12 @@
         }
       }
       let end = (_a2 = best != null ? best : bestTallCard) != null ? _a2 : pageTop + height;
-      let endCap = pageTop + idealHeight;
       if (best === null && bestTallCard === null && (merged.length || softRaw.length)) {
         const ideal = pageTop + height;
-        const elasticLimit = Math.min(sourceHeight - 8, pageTop + height * (1 + ELASTIC_FALLBACK_OVERFLOW_RATIO));
-        let elastic = null;
-        for (const candidate of sorted) {
-          if (candidate <= ideal + 0.5) continue;
-          if (candidate > elasticLimit) break;
-          if (cutsTextLine(candidate)) continue;
-          const soft = softCut(candidate);
-          if (soft.cuts && soft.hasShort) continue;
-          elastic = candidate;
-          break;
-        }
-        if (elastic !== null) {
-          end = elastic;
-          endCap = elasticLimit;
-        }
         const straddleIdx = upperBoundTop(ideal);
         const straddle = straddleIdx >= 0 && merged[straddleIdx].bottom > ideal ? merged[straddleIdx] : null;
-        let fallback = elastic;
-        if (fallback === null && straddle) {
+        let fallback = null;
+        if (straddle) {
           const safe = Math.floor(straddle.top);
           if (safe > pageTop + 1 && !cutsTextLine(safe) && !softCut(safe).hasShort) fallback = safe;
         }
@@ -3473,16 +3478,20 @@
         }
         if (fallback !== null) end = fallback;
       }
-      end = Math.min(sourceHeight, end, endCap);
-      if (end - pageTop <= 1e-6) {
-        end = Math.min(sourceHeight, pageTop + idealHeight);
+      end = Math.min(sourceHeight, end, pageTop + idealHeight);
+      if (end < sourceHeight - 0.01 && cutsTextLine(end)) {
+        const idx = upperBoundTop(end);
+        const span = idx >= 0 ? merged[idx] : null;
+        const safeTop = span ? Math.floor(span.top) : NaN;
+        if (Number.isFinite(safeTop) && safeTop > pageTop + 0.5 && safeTop <= pageTop + idealHeight) end = safeTop;
       }
+      if (end - pageTop <= 1e-6) end = Math.min(sourceHeight, pageTop + idealHeight);
       const leftover = sourceHeight - end;
       if (end - pageTop > 1e-6 && leftover > 0 && leftover < idealHeight * 0.22 && remaining >= idealHeight * 1.08) {
         const midpoint = pageTop + remaining / 2;
         let balanced = null;
         for (const candidate of sorted) {
-          if (candidate <= pageTop + idealHeight * 0.5 || candidate >= sourceHeight - 8) continue;
+          if (candidate <= pageTop + idealHeight * 0.5 || candidate > pageTop + idealHeight || candidate >= sourceHeight - 8) continue;
           if (cutsTextLine(candidate)) continue;
           if (softCut(candidate).hasShort) continue;
           if (Math.abs(candidate - midpoint) > idealHeight * 0.12) continue;
@@ -3490,77 +3499,79 @@
         }
         if (balanced !== null) end = balanced;
       }
-      const endSoft = softCut(end);
-      return { end, cutShort: endSoft.cuts && endSoft.hasShort };
-    };
-    const simulateCache = /* @__PURE__ */ new Map();
-    const simulateGreedy = (startTop) => {
-      const cached = simulateCache.get(startTop);
-      if (cached) return cached;
-      let at = startTop;
-      let pages = 0;
-      let shortCuts = 0;
-      const guard = Math.min(400, Math.max(limit + 2, 64));
-      while (at < sourceHeight - 1e-3 && pages <= guard) {
-        const remaining = sourceHeight - at;
-        if (remaining <= idealHeight * (1 + FINAL_SLICE_OVERFLOW_RATIO)) {
-          pages++;
-          at = sourceHeight;
-          break;
-        }
-        const step = computeCoreEnd(at);
-        pages++;
-        if (step.cutShort) shortCuts++;
-        if (step.end <= at + 0.5) {
-          pages = 99999;
-          break;
-        }
-        at = step.end;
-      }
-      if (at < sourceHeight - 0.5) pages = 99999;
-      const result = { pages, shortCuts };
-      simulateCache.set(startTop, result);
-      return result;
+      end = Math.min(sourceHeight, end, pageTop + idealHeight);
+      const forced = end > pageTop && end < sourceHeight - 0.5 && (best === null && bestTallCard === null && end >= pageTop + height - 0.5 || softCut(end).cuts);
+      return { end, forced };
     };
     const slices = [];
+    const sliceForcedFlags = [];
     let top = 0;
-    let linesCut = 0;
     const countCutSpans = (cut) => rawSpans.reduce((count, span) => count + (span.top < cut - 0.01 && span.bottom > cut + 0.01 ? 1 : 0), 0);
+    const rebalanceWithPrevious = (tailEnd) => {
+      const previous = slices[slices.length - 1];
+      if (!previous) return null;
+      const spanTotal = tailEnd - previous.top;
+      if (spanTotal > idealHeight * 2 || spanTotal <= idealHeight) return null;
+      const midpoint = previous.top + spanTotal / 2;
+      let bestCut = null;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const candidate of sorted) {
+        if (candidate <= previous.top + 1 || candidate >= tailEnd - 1) continue;
+        if (candidate > previous.top + idealHeight || tailEnd - candidate > idealHeight) continue;
+        if (cutsTextLine(candidate) || softCut(candidate).hasShort) continue;
+        const dist = Math.abs(candidate - midpoint);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestCut = candidate;
+        }
+      }
+      if (bestCut === null) {
+        const center = Math.round(midpoint);
+        for (let delta = 0; delta <= 64 && bestCut === null; delta++) {
+          for (const c of [center - delta, center + delta]) {
+            if (c <= previous.top + 1 || c >= tailEnd - 1) continue;
+            if (c > previous.top + idealHeight || tailEnd - c > idealHeight) continue;
+            if (!cutsTextLine(c) && !softCut(c).hasShort) {
+              bestCut = c;
+              break;
+            }
+          }
+        }
+      }
+      if (bestCut === null) return null;
+      previous.height = bestCut - previous.top;
+      sliceForcedFlags[slices.length - 1] = false;
+      return bestCut;
+    };
     while (top < sourceHeight - 1e-3 && slices.length < limit) {
       check();
       const remaining = sourceHeight - top;
-      const height = Math.min(idealHeight, remaining);
-      if (remaining <= idealHeight * (1 + FINAL_SLICE_OVERFLOW_RATIO)) {
+      if (remaining <= idealHeight) {
         const previous = slices[slices.length - 1];
         const mergedHeight = previous ? sourceHeight - previous.top : Infinity;
-        if (previous && remaining < tinySlice && mergedHeight <= idealHeight * (1 + FINAL_SLICE_OVERFLOW_RATIO)) {
-          previous.height = mergedHeight;
-        } else {
-          slices.push({ top, height: remaining });
+        if (previous && remaining < idealHeight * 0.22 && mergedHeight > idealHeight) {
+          const reb = rebalanceWithPrevious(sourceHeight);
+          if (reb !== null) {
+            sliceForcedFlags.push(false);
+            slices.push({ top: reb, height: sourceHeight - reb });
+            top = sourceHeight;
+            break;
+          }
         }
+        if (previous && remaining < tinySlice && mergedHeight <= idealHeight) {
+          previous.height = mergedHeight;
+          sliceForcedFlags[slices.length - 1] = false;
+          top = sourceHeight;
+          break;
+        }
+        slices.push({ top, height: remaining });
+        sliceForcedFlags.push(false);
         top = sourceHeight;
         break;
       }
       const step = computeCoreEnd(top);
       let end = step.end;
-      if (end < top + height - 0.5 && end < sourceHeight - 0.5) {
-        const elasticLimit = Math.min(sourceHeight - 8, top + height * (1 + ELASTIC_FALLBACK_OVERFLOW_RATIO));
-        const baseSim = simulateGreedy(end);
-        for (const candidate of sorted) {
-          if (candidate <= top + height + 0.5) continue;
-          if (candidate > elasticLimit) break;
-          if (sourceHeight - candidate < 8) continue;
-          if (cutsTextLine(candidate)) continue;
-          const soft = softCut(candidate);
-          if (soft.cuts) continue;
-          const altSim = simulateGreedy(candidate);
-          const improves = altSim.pages < baseSim.pages || altSim.pages === baseSim.pages && altSim.shortCuts < baseSim.shortCuts;
-          if (improves) {
-            end = candidate;
-            break;
-          }
-        }
-      }
+      let forced = step.forced;
       const finalSoft = softCut(end);
       if (finalSoft.cuts && finalSoft.hasShort) {
         let retreat = null;
@@ -3570,28 +3581,37 @@
             if (retreat === null || span.top > retreat) retreat = span.top;
           }
         }
-        if (retreat !== null && retreat > top + 1 && !cutsTextLine(retreat)) end = retreat;
+        if (retreat !== null && retreat > top + 1 && !cutsTextLine(retreat)) {
+          end = retreat;
+          forced = false;
+        }
       }
-      const trailing = sourceHeight - end;
-      if (trailing > 0 && trailing < tinySlice && sourceHeight - top <= idealHeight * (1 + FINAL_SLICE_OVERFLOW_RATIO)) {
-        end = sourceHeight;
-      }
-      if (slices.length && end - top < tinySlice) {
+      end = Math.min(end, top + idealHeight, sourceHeight);
+      if (end - top <= 1e-6) end = Math.min(sourceHeight, top + idealHeight);
+      if (slices.length && end < sourceHeight - 0.5 && end - top < tinySlice) {
         const previous = slices[slices.length - 1];
         const mergedHeight = end - previous.top;
-        if (mergedHeight <= idealHeight * (1 + FINAL_SLICE_OVERFLOW_RATIO)) {
+        if (mergedHeight <= idealHeight && !cutsTextLine(end)) {
           previous.height = mergedHeight;
+          sliceForcedFlags[slices.length - 1] = softCut(end).cuts;
           top = end;
           continue;
         }
       }
-      const cutSpans = countCutSpans(end);
-      if (cutSpans > 0) linesCut += cutSpans;
+      if (countCutSpans(end) > 0) forced = false;
       slices.push({ top, height: end - top });
+      sliceForcedFlags.push(forced);
       top = end;
     }
+    let linesCut = 0;
+    const forcedCuts = [];
+    for (let i = 0; i < slices.length - 1; i++) {
+      const cutY = slices[i].top + slices[i].height;
+      linesCut += countCutSpans(cutY);
+      if (sliceForcedFlags[i] && cutY < sourceHeight - 0.5) forcedCuts.push({ sliceIndex: i, y: cutY });
+    }
     if (sourceHeight - top <= 0.01) top = sourceHeight;
-    return { slices, truncated: top < sourceHeight - 0.5, linesCut };
+    return { slices, truncated: top < sourceHeight - 0.5, linesCut, forcedCuts };
   }
   function rounded2(value) {
     return Math.round(value * 1e3) / 1e3;
@@ -3922,9 +3942,10 @@ ${JSON.stringify(items)}`;
     let skipped = 0;
     let truncated = false;
     const skippedItems = [];
+    const detailCap = Number.isFinite(options.maxSkippedLinkDetails) && options.maxSkippedLinkDetails >= 0 ? Math.floor(options.maxSkippedLinkDetails) : 2e3;
     const noteSkip = (reason, anchorEl) => {
       skipped++;
-      if (skippedItems.length >= 2e3) return;
+      if (skippedItems.length >= detailCap) return;
       try {
         const b = anchorEl.getBoundingClientRect();
         const rawLeft = b.left + view.scrollX, rawTop = b.top + view.scrollY;
@@ -4081,7 +4102,7 @@ ${JSON.stringify(items)}`;
         noteSkip("link skipped by validation or parse guard", anchor);
       }
     }
-    return { links, destinations, skipped, truncated, skippedItems };
+    return { links, destinations, skipped, overflowSkippedCount: Math.max(0, skipped - skippedItems.length), truncated, skippedItems };
   }
   function collectLayoutFormFields(document2, options = {}) {
     var _a, _b;
@@ -5339,7 +5360,6 @@ ${JSON.stringify(items)}`;
     };
   }
   async function captureStructuredDocument(document2, options = {}) {
-    const width = capturePageWidth(document2);
     const fetchFont = options.fetchFont;
     const fontPreload = await preloadIconFonts(document2, __spreadValues(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), fetchFont ? { fetchFont } : {})).catch(() => null);
     const restoreHeaders = restoreParkedStickyHeaders(document2, document2.defaultView);
@@ -5347,16 +5367,20 @@ ${JSON.stringify(items)}`;
     if (options.interactionState === "expand-all") {
       for (const item of Array.from(document2.querySelectorAll("details:not([open])")).slice(0, 500)) {
         const d = item;
+        const prevOpen = d.open;
         d.open = true;
-        openedDetails.push(d);
+        openedDetails.push({ el: d, open: prevOpen });
       }
     }
     try {
-      return await withExpandedPage(document2, (expanded) => captureStructuredDocumentExpanded(document2, options, expanded, width, fontPreload));
+      return await withExpandedPage(document2, async (expanded) => {
+        const width = capturePageWidth(document2);
+        return captureStructuredDocumentExpanded(document2, options, expanded, width, fontPreload);
+      });
     } finally {
-      for (const d of openedDetails) {
+      for (const item of openedDetails) {
         try {
-          d.open = false;
+          item.el.open = item.open;
         } catch (e) {
         }
       }
@@ -5442,7 +5466,7 @@ ${JSON.stringify(items)}`;
     function effectiveOpacity(element) {
       let product = 1;
       let node = element;
-      for (let depth = 0; node && depth < 64; depth++, node = node.parentElement) {
+      for (let depth = 0; node && depth < 64; depth++) {
         let raw = Number.NaN;
         try {
           raw = Number.parseFloat(view.getComputedStyle(node).opacity);
@@ -5451,6 +5475,18 @@ ${JSON.stringify(items)}`;
         }
         if (Number.isFinite(raw)) product *= Math.max(0, Math.min(1, raw));
         if (product <= 5e-4) return 0;
+        if (node.parentElement) {
+          node = node.parentElement;
+          continue;
+        }
+        let rootNode = null;
+        try {
+          rootNode = node.getRootNode();
+        } catch (e) {
+          rootNode = null;
+        }
+        const shadowHost = rootNode && rootNode.nodeType === 11 ? rootNode.host : null;
+        node = shadowHost && shadowHost !== node ? shadowHost : null;
       }
       return product;
     }
@@ -5463,6 +5499,7 @@ ${JSON.stringify(items)}`;
         if (op < 0.999) out = __spreadProps(__spreadValues({}, element), { opacity: Math.round(op * 1e4) / 1e4 });
       }
       records.push({ order: order++, anchors: source ? anchorsFor(source) : [], element: out });
+      return out;
     };
     const sourceUrl = ((_a = document2.location) == null ? void 0 : _a.href) || document2.baseURI || "";
     const htmlStyle = view.getComputedStyle(document2.documentElement);
@@ -6303,7 +6340,7 @@ ${JSON.stringify(items)}`;
             color: androidColor(st.color) || "#111111",
             clipX: ln.clipX === true
           }, ls !== 0 ? { letterSpacing: ls } : {}), tt && ["uppercase", "lowercase", "capitalize"].includes(tt) ? { textTransform: tt } : {});
-          record(out, host);
+          record(out, tn);
         }
       }
     };
@@ -6466,8 +6503,8 @@ ${JSON.stringify(items)}`;
           const lineBand = { top: elementOut.y, bottom: elementOut.y + elementOut.height };
           if (bucket) bucket.push(lineBand);
           else containerLines.set(container, [lineBand]);
-          record(elementOut, text);
-          if (joinSpace && joinSibling) pendingJoin = { target: joinSibling, element: elementOut };
+          const recordedText = record(elementOut, text);
+          if (joinSpace && joinSibling) pendingJoin = { target: joinSibling, element: recordedText };
         }
         current = walker.nextNode();
         continue;
@@ -6513,7 +6550,10 @@ ${JSON.stringify(items)}`;
           } catch (e) {
             unsupported++;
           }
-        } else unsupported++;
+        } else {
+          unsupported++;
+          pushLoss({ code: "OPAQUE_REGION", count: 1, bbox: sourceBbox(element), mechanism: "M4", severity: "opaque", category: "F2", reason: "Video without poster cannot be represented statically in semantic contract; appearance region not captured and ledgered" });
+        }
       } else if (tag === "SVG") addFallback(element, "icon", false, false);
       else if (tag === "CANVAS") {
         addFallback(element, "fallback", false, true);
@@ -6621,6 +6661,8 @@ ${JSON.stringify(items)}`;
     };
     let cursor = 0;
     let failedFallbacks = 0;
+    let rasterizeFailedFallbacks = 0;
+    let budgetRejectedInFlight = 0;
     let complexFallbacks = 0;
     let totalCharacters = pseudoIconCharacters;
     const failedRefs = /* @__PURE__ */ new Set();
@@ -6637,18 +6679,19 @@ ${JSON.stringify(items)}`;
           const resource = await rasterizeIndependentElement(document2, task.element, __spreadProps(__spreadValues(__spreadValues({}, options), task.options || {}), {
             decorationOnly: task.decorationOnly
           }));
-          if (totalCharacters + resource.data.length > MAX_TOTAL_IMAGE_CHARS2) {
-            budgetStopped = true;
-            failedRefs.add(task.ref);
-            failedFallbacks++;
-            break;
-          }
           if (await checkFallbackBlank(resource.data)) {
             failedRefs.add(task.ref);
             failedFallbacks++;
             rejectedBlankFallbacks++;
             pushLoss({ code: "FALLBACK_BLANK_REJECTED", count: 1, bbox: sourceBbox(task.element), mechanism: "M4", severity: "degraded", category: "F2", reason: "Local fallback rejected by pixel alpha/variance check (blank or near-black frame); not accepted as preserved appearance" });
             continue;
+          }
+          if (totalCharacters + resource.data.length > MAX_TOTAL_IMAGE_CHARS2) {
+            budgetStopped = true;
+            budgetRejectedInFlight++;
+            failedRefs.add(task.ref);
+            failedFallbacks++;
+            break;
           }
           totalCharacters += resource.data.length;
           resources[task.ref] = resource;
@@ -6664,12 +6707,14 @@ ${JSON.stringify(items)}`;
           }
           failedRefs.add(task.ref);
           failedFallbacks++;
+          rasterizeFailedFallbacks++;
         } finally {
           (_a2 = options.onProgress) == null ? void 0 : _a2.call(options, index + 1, fallbackTasks.length, "resources");
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, fallbackTasks.length) }, worker));
+    const budgetSkippedTotal = budgetStopped ? budgetRejectedInFlight + Math.max(0, fallbackTasks.length - cursor) : 0;
     const compareAnchors = (a, b) => {
       const ta = a ? a.tier : 1;
       const tb = b ? b.tier : 1;
@@ -6737,12 +6782,25 @@ ${JSON.stringify(items)}`;
       if (rows.length >= 3) paragraphKeepSpans.push({ top: rows[rows.length - 2].top, bottom: rows[rows.length - 1].bottom });
     }
     const keepSpans = [...textLineSpans, ...paragraphKeepSpans];
-    const envelopeStrategy = options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document";
+    const requestedEnvelopeStrategy = options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document";
+    const envelopeStrategy = "document";
+    if (requestedEnvelopeStrategy !== envelopeStrategy) {
+      pushLoss({
+        code: "ENVELOPE_POLICY_APPLIED",
+        count: 1,
+        bbox: null,
+        mechanism: "M7",
+        severity: "info",
+        reason: "Semantic display-list capture executes static document flow (strategy=document, stickyMode=in-flow, fixedMode=once-ledger); requested viewport-sequence envelope is only executed by visual-complete raster capture"
+      });
+      warnings.push("\u8BED\u4E49\u663E\u793A\u5217\u8868\u6309\u9759\u6001\u6587\u6863\u6D41\u6355\u83B7\uFF08envelope.strategy=document, stickyMode=in-flow, fixedMode=once-ledger\uFF09\uFF1B\u8BF7\u6C42\u7684 viewport-sequence \u5305\u7EDC\u4EC5\u7531\u89C6\u89C9\u5B8C\u5907\u6805\u683C\u6A21\u5F0F\u6267\u884C\uFF08ENVELOPE_POLICY_APPLIED\uFF09");
+    }
     const interactionState = options.interactionState === "expand-all" ? "expand-all" : "visible";
     const hCap = Number.isFinite(options.hCap) && options.hCap >= 64 ? Math.floor(options.hCap) : DEFAULT_H_CAP;
     const pCap = Number.isFinite(options.maxPages) ? Math.max(1, Math.min(MAX_STRUCTURED_PAGES, Math.floor(options.maxPages))) : DEFAULT_P_CAP;
     const plannedSourceHeight = Math.min(height, hCap);
-    const plan = planStructuredSlices(plannedSourceHeight, idealHeight, boundaryHints.filter((b) => b > 0 && b < plannedSourceHeight), pCap, keepSpans, __spreadProps(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), {
+    const sliceIdealHeight = Math.max(1, Math.floor((idealHeight - 0.01) * 1e3) / 1e3);
+    const plan = planStructuredSlices(plannedSourceHeight, sliceIdealHeight, boundaryHints.filter((b) => b > 0 && b < plannedSourceHeight), pCap, keepSpans, __spreadProps(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), {
       softSpans: cardKeepSpans.filter((span) => span.top < plannedSourceHeight)
     }));
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
@@ -6772,24 +6830,76 @@ ${JSON.stringify(items)}`;
     for (const warning of fallbackWarnings) warnings.push(warning);
     const laidOut = layoutStructuredElements(finalElements, plan.slices, width);
     const collectedLinks = collectStructuredLinks(document2, view, width, height, __spreadProps(__spreadValues({}, options), { omitElements: omittedNodes, ignoreAriaHidden }));
-    const linkLayout = layoutStructuredLinks(collectedLinks.links, collectedLinks.destinations, plan.slices, width, options);
+    const inBoundsDestinations = collectedLinks.destinations.filter((d) => d.y <= finalHeight);
+    const inBoundsDestIds = new Set(inBoundsDestinations.map((d) => d.id));
+    const keptCapturedLinks = [];
+    const outOfRangeGotos = [];
+    for (const link of collectedLinks.links) {
+      if (link.action.type === "goto" && !inBoundsDestIds.has(link.action.destination)) outOfRangeGotos.push(link);
+      else keptCapturedLinks.push(link);
+    }
+    const linkLayout = layoutStructuredLinks(keptCapturedLinks, inBoundsDestinations, plan.slices, width, options);
     if (truncatedText || laidOut.truncated) warnings.push("\u53EF\u89C1\u5143\u7D20\u8FC7\u591A\u6216\u5750\u6807\u4E0D\u53D7\u652F\u6301\uFF0C\u7ED3\u6784\u5316\u5185\u5BB9\u5DF2\u6309\u5B89\u5168\u4E0A\u9650\u622A\u65AD");
-    if (collectedLinks.skipped) warnings.push(`${collectedLinks.skipped} \u4E2A\u65E0\u6548\u3001\u4E0D\u53EF\u89C1\u6216\u4E0D\u5B89\u5168\u7684\u94FE\u63A5\u5DF2\u8DF3\u8FC7`);
+    const totalSkippedLinks = collectedLinks.skipped + outOfRangeGotos.length;
+    if (totalSkippedLinks) warnings.push(`${totalSkippedLinks} \u4E2A\u65E0\u6548\u3001\u4E0D\u53EF\u89C1\u3001\u4E0D\u5B89\u5168\u6216\u76EE\u6807\u8D85\u51FA\u6355\u83B7\u8303\u56F4\u7684\u94FE\u63A5\u5DF2\u8DF3\u8FC7`);
     if (collectedLinks.truncated || linkLayout.truncated) warnings.push("\u94FE\u63A5\u6216\u5185\u90E8\u76EE\u6807\u8D85\u8FC7\u5B89\u5168\u4E0A\u9650\uFF0C\u5DF2\u6309\u987A\u5E8F\u622A\u65AD");
     if (failedFallbacks) warnings.push(`${failedFallbacks} \u4E2A\u72EC\u7ACB\u56FE\u6807\u6216\u5C40\u90E8\u964D\u7EA7\u533A\u57DF\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u5DF2\u8DF3\u8FC7`);
     if (complexFallbacks) warnings.push(`${complexFallbacks} \u5904\u753B\u5E03\u6216\u590D\u6742\u80CC\u666F\u5DF2\u6309\u72EC\u7ACB\u5C40\u90E8\u56FE\u50CF\u4FDD\u7559\uFF0C\u672A\u751F\u6210\u6574\u9875\u622A\u56FE`);
     if (fallbackOverflow) warnings.push(`${fallbackOverflow} \u5904\u5C40\u90E8\u964D\u7EA7\u5185\u5BB9\u8D85\u8FC7\u6570\u91CF\u4E0A\u9650\uFF0C\u5DF2\u8DF3\u8FC7`);
     if (unsupported) warnings.push(`${unsupported} \u5904\u5D4C\u5165\u5185\u5BB9\u65E0\u6CD5\u5B89\u5168\u62C6\u5206\uFF0C\u5DF2\u8DF3\u8FC7\uFF08\u5747\u5DF2\u9010\u9879\u8BB0\u5165 losses \u8D26\u672C\uFF09`);
-    if (budgetStopped) pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M5", reason: "44MiB total image budget reached; remaining local fallbacks skipped" });
+    if (budgetSkippedTotal > 0) pushLoss({ code: "PAGE_BUDGET_REACHED", count: budgetSkippedTotal, bbox: null, mechanism: "M5", reason: `44MiB total image budget reached; ${budgetSkippedTotal} local fallback images skipped` });
     if (fallbackOverflow > 0) pushLoss({ code: "PAGE_BUDGET_REACHED", count: fallbackOverflow, bbox: null, mechanism: "M5", reason: `${fallbackOverflow} local fallbacks exceeded MAX_LOCAL_FALLBACKS cap` });
     if (pseudoIconDropped > 0) pushLoss({ code: "PAGE_BUDGET_REACHED", count: pseudoIconDropped, bbox: null, mechanism: "M5", reason: `${pseudoIconDropped} pseudo icons exceeded icon cap` });
-    if (failedFallbacks > 0 && rejectedBlankFallbacks < failedFallbacks) {
-      pushLoss({ code: "PAGE_BUDGET_REACHED", count: failedFallbacks - rejectedBlankFallbacks, bbox: null, mechanism: "M5", reason: `${failedFallbacks - rejectedBlankFallbacks} local fallbacks could not be rasterized or exceeded per-image limits` });
+    if (rasterizeFailedFallbacks > 0) {
+      pushLoss({ code: "PAGE_BUDGET_REACHED", count: rasterizeFailedFallbacks, bbox: null, mechanism: "M5", reason: `${rasterizeFailedFallbacks} local fallbacks could not be rasterized or exceeded per-image limits` });
     }
     if (laidOut.truncated || truncatedText) pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M5", reason: "Structured element/text/JSON budget limit reached during slice layout" });
     if (plan.linesCut > 0) pushLoss({ code: "PROTECTED_SPAN_CUT", count: plan.linesCut, bbox: { x: 0, y: 0, width, height: Math.max(1, Math.round(finalHeight)) }, mechanism: "M6", severity: "warn", category: "F4", reason: `${plan.linesCut} protected line/card spans crossed slice boundaries (protected-span warning, distinct from placed text bbox crossings)` });
+    for (const cut of plan.forcedCuts) {
+      pushLoss({
+        code: "FORCED_SPLIT",
+        count: 1,
+        bbox: { x: 0, y: Math.max(0, Math.min(Math.max(0, finalHeight - 0.5), rounded2(cut.y))), width: Math.max(1, width), height: 1 },
+        mechanism: "M6",
+        severity: "warn",
+        category: "F4",
+        sliceIndex: cut.sliceIndex,
+        reason: `Forced structured slice cut at document y=${rounded2(cut.y)}px within idealHeight limit (no clean non-protected boundary inside page height; uniform scale preserved without bottom clipping)`
+      });
+    }
     for (const item of collectedLinks.skippedItems) {
       pushLoss({ code: "LINK_SKIPPED", count: 1, bbox: item.bbox, mechanism: "M12", severity: "warn", reason: item.reason });
+    }
+    if (collectedLinks.overflowSkippedCount > 0) {
+      pushLoss({
+        code: "LINK_SKIPPED",
+        count: collectedLinks.overflowSkippedCount,
+        bbox: { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, Math.round(Math.min(height, finalHeight))) },
+        mechanism: "M12",
+        severity: "warn",
+        reason: `Summary entry (per-item LINK_SKIPPED detail cap reached): ${collectedLinks.overflowSkippedCount} additional links skipped for unsafe/invalid/disabled href or missing target; overflow counted once`
+      });
+    }
+    for (const link of outOfRangeGotos.slice(0, 2e3)) {
+      pushLoss({
+        code: "LINK_SKIPPED",
+        count: 1,
+        bbox: link.fragments[0] || { x: 0, y: 0, width: 1, height: 1 },
+        mechanism: "M12",
+        severity: "warn",
+        reason: "Internal anchor target is outside the final captured height; goto link omitted to preserve destination closure"
+      });
+    }
+    if (outOfRangeGotos.length > 2e3) {
+      const rest = outOfRangeGotos.slice(2e3);
+      pushLoss({
+        code: "LINK_SKIPPED",
+        count: rest.length,
+        bbox: rest[0].fragments[0] || { x: 0, y: 0, width: 1, height: 1 },
+        mechanism: "M12",
+        severity: "warn",
+        reason: `Summary entry: ${rest.length} additional goto links omitted because targets lie outside final captured height`
+      });
     }
     if (collectedLinks.truncated || linkLayout.truncated) {
       pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M12", reason: "Link/destination budget or cross-slice link layout limit reached" });
@@ -6815,10 +6925,58 @@ ${JSON.stringify(items)}`;
     if (textBboxCrossings > 0) {
       pushLoss({ code: "TEXT_BBOX_CROSSING", count: textBboxCrossings, bbox: { x: 0, y: 0, width, height: Math.max(1, Math.round(finalHeight)) }, mechanism: "M6", severity: "warn", reason: `${textBboxCrossings} placed text elements cross their slice bbox bounds` });
     }
+    let cappedHeadingForms = 0;
+    const pageBlocks = laidOut.pages.map((elements, index) => {
+      const slice = plan.slices[index];
+      const sliceTop = slice.top, sliceH = slice.height;
+      const pageHeadings = [];
+      for (const h of docHeadings) {
+        if (h.y < sliceTop - 0.5 || h.y >= sliceTop + sliceH) continue;
+        if (pageHeadings.length >= 200) {
+          cappedHeadingForms++;
+          continue;
+        }
+        pageHeadings.push({ level: h.level, text: h.text, y: rounded2(Math.max(0, Math.min(sliceH, h.y - sliceTop))) });
+      }
+      const pageForms = [];
+      const namesInSlice = /* @__PURE__ */ new Set();
+      for (const item of formData.items) {
+        if (item.docY < sliceTop - 0.5 || item.docY >= sliceTop + sliceH) continue;
+        if (pageForms.length >= 200) {
+          cappedHeadingForms++;
+          continue;
+        }
+        let fname = item.field.name;
+        let suffix = 2;
+        while (namesInSlice.has(fname)) fname = `${item.field.name.slice(0, 110)}__${suffix++}`;
+        namesInSlice.add(fname);
+        const localY = Math.max(0, Math.min(sliceH - 0.5, item.docY - sliceTop));
+        const localH = Math.max(0.5, Math.min(item.field.rect.height, sliceH - localY));
+        const fx = Math.max(0, Math.min(Math.max(0, width - 1), item.field.rect.x));
+        const fw = Math.max(0.5, Math.min(item.field.rect.width, width - fx));
+        pageForms.push(__spreadProps(__spreadValues({}, item.field), { name: fname, rect: { x: rounded2(fx), y: rounded2(localY), width: rounded2(fw), height: rounded2(localH) } }));
+      }
+      return { blocks: [{
+        type: "layout",
+        sourceWidth: width,
+        sourceHeight: slice.height,
+        elements,
+        links: linkLayout.links[index],
+        destinations: linkLayout.destinations[index],
+        headings: pageHeadings,
+        formFields: pageForms
+      }] };
+    });
+    if (cappedHeadingForms > 0) {
+      pushLoss({ code: "PAGE_BUDGET_REACHED", count: cappedHeadingForms, bbox: null, mechanism: "M5", severity: "warn", reason: `${cappedHeadingForms} headings/form fields exceeded the 200-per-page layout limit and were omitted` });
+      warnings.push(`\u90E8\u5206\u6807\u9898/\u8868\u5355\u5B57\u6BB5\u8D85\u51FA\u5355\u9875 200 \u4E0A\u9650\u5DF2\u7701\u7565 ${cappedHeadingForms} \u9879\uFF08PAGE_BUDGET_REACHED\uFF09`);
+    }
     const finalLosses = finalizeLosses(losses);
     const coverageRatio = height > 0 ? Math.min(1, finalHeight / height) : 1;
     const envelope = buildDefaultEnvelope({
       strategy: envelopeStrategy,
+      stickyMode: "in-flow",
+      fixedMode: "once-ledger",
       interactionState,
       hCap,
       pCap,
@@ -6828,8 +6986,8 @@ ${JSON.stringify(items)}`;
       frozen: true,
       snapshotId: fingerprintText(`v4|${envelopeStrategy}|${interactionState}|${width}|${hCap}|${pCap}|${Math.round(finalHeight)}|${document2.title}`)
     });
-    const eligibleLinks = collectedLinks.links.length + collectedLinks.skipped;
-    const linkCoverage = eligibleLinks > 0 ? collectedLinks.links.length / eligibleLinks : null;
+    const eligibleLinks = keptCapturedLinks.length + totalSkippedLinks;
+    const linkCoverage = eligibleLinks > 0 ? keptCapturedLinks.length / eligibleLinks : null;
     const emptyPages = laidOut.pages.filter((els) => els.length === 0).length;
     const attStatus = finalLosses.length === 0 && textBboxCrossings === 0 ? "PASS" : "PARTIAL";
     return {
@@ -6845,35 +7003,7 @@ ${JSON.stringify(items)}`;
           coverageClass: "U_sem",
           envelope
         }, options.riskRecord ? { risk: options.riskRecord } : {}),
-        pages: laidOut.pages.map((elements, index) => {
-          const slice = plan.slices[index];
-          const sliceTop = slice.top, sliceH = slice.height;
-          const pageHeadings = docHeadings.filter((h) => h.y >= sliceTop - 0.5 && h.y < sliceTop + sliceH).map((h) => ({ level: h.level, text: h.text, y: rounded2(Math.max(0, Math.min(sliceH, h.y - sliceTop))) }));
-          const pageForms = [];
-          const namesInSlice = /* @__PURE__ */ new Set();
-          for (const item of formData.items) {
-            if (item.docY < sliceTop - 0.5 || item.docY >= sliceTop + sliceH) continue;
-            let fname = item.field.name;
-            let suffix = 2;
-            while (namesInSlice.has(fname)) fname = `${item.field.name.slice(0, 110)}__${suffix++}`;
-            namesInSlice.add(fname);
-            const localY = Math.max(0, Math.min(sliceH - 0.5, item.docY - sliceTop));
-            const localH = Math.max(0.5, Math.min(item.field.rect.height, sliceH - localY));
-            const fx = Math.max(0, Math.min(Math.max(0, width - 1), item.field.rect.x));
-            const fw = Math.max(0.5, Math.min(item.field.rect.width, width - fx));
-            pageForms.push(__spreadProps(__spreadValues({}, item.field), { name: fname, rect: { x: rounded2(fx), y: rounded2(localY), width: rounded2(fw), height: rounded2(localH) } }));
-          }
-          return { blocks: [{
-            type: "layout",
-            sourceWidth: width,
-            sourceHeight: slice.height,
-            elements,
-            links: linkLayout.links[index],
-            destinations: linkLayout.destinations[index],
-            headings: pageHeadings,
-            formFields: pageForms
-          }] };
-        }),
+        pages: pageBlocks,
         resources,
         losses: finalLosses,
         attestation: {
@@ -7092,6 +7222,85 @@ ${JSON.stringify(items)}`;
   }
 
   // src/raster-capture.ts
+  var MAX_RASTER_IMAGE_BYTES = 5 * 1024 * 1024;
+  var OWN_UI_SELECTOR2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  var MAX_DOCUMENT_FRAMES = 400;
+  var MAX_DETAILS_EXPAND = 500;
+  function base64DecodedByteLength(base642) {
+    let effective = 0;
+    let padding = 0;
+    for (let i = 0; i < base642.length; i++) {
+      const code = base642.charCodeAt(i);
+      if (code === 32 || code === 9 || code === 10 || code === 13) continue;
+      effective++;
+      if (code === 61) padding++;
+    }
+    return Math.max(0, Math.floor(effective * 3 / 4) - padding);
+  }
+  function rasterLineTrimEnd(rawText) {
+    const t = rawText.trimEnd();
+    return t.trim() ? t : null;
+  }
+  function encodeSliceImageWithinBudget(fullCanvas, encodeCanvas, imageFormat, baseQuality) {
+    const baseMime = imageFormat === "jpeg" ? "image/jpeg" : "image/png";
+    const initialQuality = imageFormat === "jpeg" ? Math.min(1, Math.max(0.05, baseQuality || 0.85)) : null;
+    const extractBase64 = (dataUrl) => {
+      const comma = dataUrl.indexOf(",");
+      return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+    };
+    const tryEncode = (canvas, mime, quality) => {
+      const dataUrl = quality !== null ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+      const data = extractBase64(dataUrl);
+      return { data, bytes: base64DecodedByteLength(data), mime, quality };
+    };
+    const first = tryEncode(fullCanvas, baseMime, initialQuality);
+    if (first.bytes <= MAX_RASTER_IMAGE_BYTES) {
+      return { resource: { mime: first.mime, data: first.data }, reencodedForBudget: false, pixelRatio: 1, quality: initialQuality, mime: first.mime };
+    }
+    const drawScaled = (ratio) => {
+      const w = Math.max(1, Math.round(fullCanvas.width * ratio));
+      const h = Math.max(1, Math.round(fullCanvas.height * ratio));
+      if (w < 1 || h < 1) return false;
+      encodeCanvas.width = w;
+      encodeCanvas.height = h;
+      const ectx = encodeCanvas.getContext("2d");
+      if (!ectx) return false;
+      try {
+        ectx.fillStyle = "#ffffff";
+        ectx.fillRect(0, 0, w, h);
+        ectx.drawImage(fullCanvas, 0, 0, fullCanvas.width, fullCanvas.height, 0, 0, w, h);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+    if (imageFormat === "jpeg" && initialQuality !== null) {
+      for (const q of [0.85, 0.7, 0.5, 0.35]) {
+        if (q >= initialQuality - 1e-6) continue;
+        const r = tryEncode(fullCanvas, "image/jpeg", q);
+        if (r.bytes <= MAX_RASTER_IMAGE_BYTES) {
+          return { resource: { mime: r.mime, data: r.data }, reencodedForBudget: true, pixelRatio: 1, quality: q, mime: r.mime };
+        }
+      }
+    }
+    const ratios = [0.85, 0.7, 0.55, 0.4, 0.3, 0.2, 0.12];
+    for (const ratio of ratios) {
+      if (!drawScaled(ratio)) continue;
+      const q = imageFormat === "jpeg" ? 0.5 : null;
+      const r = tryEncode(encodeCanvas, baseMime, q);
+      if (r.bytes <= MAX_RASTER_IMAGE_BYTES) {
+        return { resource: { mime: r.mime, data: r.data }, reencodedForBudget: true, pixelRatio: ratio, quality: q, mime: r.mime };
+      }
+    }
+    if (drawScaled(0.08)) {
+      const q = imageFormat === "jpeg" ? 0.3 : null;
+      const r = tryEncode(encodeCanvas, baseMime, q);
+      if (r.bytes <= MAX_RASTER_IMAGE_BYTES) {
+        return { resource: { mime: r.mime, data: r.data }, reencodedForBudget: true, pixelRatio: 0.08, quality: q, mime: r.mime };
+      }
+    }
+    return { resource: null, reencodedForBudget: true, pixelRatio: 0, quality: null, mime: baseMime };
+  }
   function planRasterSlices(imageHeightPx, maxSliceHeightPx, isBlankRow) {
     const slices = [];
     let forcedCount = 0;
@@ -7182,7 +7391,7 @@ ${JSON.stringify(items)}`;
       if (++counter.n > 2e4) return;
       const textNode = node;
       const parent = textNode.parentElement;
-      if (parent && (textNode.textContent || "").trim() && visibleTextParent(parent, view) && !parent.closest("script,style,noscript,svg,canvas,iframe,object,embed,#pdf-blitzkrieg-generate")) {
+      if (parent && (textNode.textContent || "").trim() && visibleTextParent(parent, view) && !parent.closest("script,style,noscript,svg,canvas,iframe,object,embed,#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style")) {
         const cs = view.getComputedStyle(parent);
         const fontSize = Number.parseFloat(cs.fontSize);
         if (!(fontSize >= 1 && fontSize <= 512)) {
@@ -7194,8 +7403,8 @@ ${JSON.stringify(items)}`;
         const laidOut = textNodeLines(docOwner, textNode, options);
         for (const line of laidOut.lines) {
           const r = line.rect;
-          const t = line.text.replace(/\s+$/, "");
-          if (!t.trim()) continue;
+          const t = rasterLineTrimEnd(line.text);
+          if (t === null) continue;
           texts.push(__spreadProps(__spreadValues({
             type: "text",
             text: t.slice(0, 2e3),
@@ -7233,7 +7442,7 @@ ${JSON.stringify(items)}`;
     return texts;
   }
   async function captureVisualCompleteDocument(document2, options = {}) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g;
     const provider = options.trustedRasterProvider || getGlobalProvider();
     if (!provider || typeof provider.captureViewport !== "function") {
       throw new Error("TRUSTED_SURFACE_UNAVAILABLE");
@@ -7256,36 +7465,78 @@ ${JSON.stringify(items)}`;
     freezeStyle.setAttribute("data-pdf-blitzkrieg-freeze", "1");
     freezeStyle.textContent = "*,*::before,*::after{animation-play-state:paused!important;transition:none!important}";
     (document2.head || document2.documentElement).appendChild(freezeStyle);
-    const fixedRestores = [];
-    if (strategy === "document") {
-      for (const el of Array.from(document2.querySelectorAll("*")).slice(0, 3e3)) {
-        let cs;
-        try {
-          cs = view.getComputedStyle(el);
-        } catch (e) {
-          continue;
-        }
-        if (cs.position !== "fixed") continue;
-        const htmlEl = el;
-        if (!htmlEl.style) continue;
-        const r = htmlEl.getBoundingClientRect();
-        const oldPosition = htmlEl.style.position;
-        const oldTop = htmlEl.style.top;
-        const oldLeft = htmlEl.style.left;
-        htmlEl.style.position = "absolute";
-        htmlEl.style.top = `${r.top + view.scrollY}px`;
-        htmlEl.style.left = `${r.left + view.scrollX}px`;
-        fixedRestores.push(() => {
-          htmlEl.style.position = oldPosition;
-          htmlEl.style.top = oldTop;
-          htmlEl.style.left = oldLeft;
-        });
-      }
+    const uiHideStyle = document2.createElement("style");
+    uiHideStyle.setAttribute("data-pdf-blitzkrieg-hide-ui", "1");
+    uiHideStyle.textContent = `${OWN_UI_SELECTOR2}{display:none!important}`;
+    (document2.head || document2.documentElement).appendChild(uiHideStyle);
+    const uiRestores = [];
+    for (const el of Array.from(document2.querySelectorAll(OWN_UI_SELECTOR2))) {
+      const htmlEl = el;
+      if (!htmlEl.style) continue;
+      const oldDisplay = htmlEl.style.getPropertyValue("display");
+      const oldPriority = htmlEl.style.getPropertyPriority("display");
+      htmlEl.style.setProperty("display", "none", "important");
+      uiRestores.push(() => {
+        if (oldDisplay) htmlEl.style.setProperty("display", oldDisplay, oldPriority);
+        else htmlEl.style.removeProperty("display");
+      });
     }
+    const fixedRestores = [];
+    const stickyRestores = [];
+    const detailsRestores = [];
     try {
+      if (strategy === "document") {
+        for (const el of Array.from(document2.querySelectorAll("*")).slice(0, 3e3)) {
+          const htmlEl = el;
+          if (typeof htmlEl.matches === "function" && (htmlEl.matches(OWN_UI_SELECTOR2) || htmlEl.closest && htmlEl.closest(OWN_UI_SELECTOR2))) continue;
+          let cs;
+          try {
+            cs = view.getComputedStyle(el);
+          } catch (e) {
+            continue;
+          }
+          if (!htmlEl.style) continue;
+          if (cs.position === "fixed") {
+            const r = htmlEl.getBoundingClientRect();
+            const oldPosition = htmlEl.style.getPropertyValue("position");
+            const oldTop = htmlEl.style.getPropertyValue("top");
+            const oldLeft = htmlEl.style.getPropertyValue("left");
+            const posPri = htmlEl.style.getPropertyPriority("position");
+            const topPri = htmlEl.style.getPropertyPriority("top");
+            const leftPri = htmlEl.style.getPropertyPriority("left");
+            htmlEl.style.setProperty("position", "absolute", "important");
+            htmlEl.style.setProperty("top", `${r.top + view.scrollY}px`, "important");
+            htmlEl.style.setProperty("left", `${r.left + view.scrollX}px`, "important");
+            fixedRestores.push(() => {
+              if (oldPosition) htmlEl.style.setProperty("position", oldPosition, posPri);
+              else htmlEl.style.removeProperty("position");
+              if (oldTop) htmlEl.style.setProperty("top", oldTop, topPri);
+              else htmlEl.style.removeProperty("top");
+              if (oldLeft) htmlEl.style.setProperty("left", oldLeft, leftPri);
+              else htmlEl.style.removeProperty("left");
+            });
+          } else if (cs.position === "sticky") {
+            const oldPosition = htmlEl.style.getPropertyValue("position");
+            const oldTop = htmlEl.style.getPropertyValue("top");
+            const posPri = htmlEl.style.getPropertyPriority("position");
+            const topPri = htmlEl.style.getPropertyPriority("top");
+            htmlEl.style.setProperty("position", "relative", "important");
+            htmlEl.style.setProperty("top", "auto", "important");
+            stickyRestores.push(() => {
+              if (oldPosition) htmlEl.style.setProperty("position", oldPosition, posPri);
+              else htmlEl.style.removeProperty("position");
+              if (oldTop) htmlEl.style.setProperty("top", oldTop, topPri);
+              else htmlEl.style.removeProperty("top");
+            });
+          }
+        }
+      }
       if (interactionState === "expand-all") {
-        const details = Array.from(document2.querySelectorAll("details:not([open])")).slice(0, 500);
-        for (const d of details) d.open = true;
+        const details = Array.from(document2.querySelectorAll("details:not([open])")).slice(0, MAX_DETAILS_EXPAND);
+        for (const d of details) {
+          detailsRestores.push({ el: d, open: d.open });
+          d.open = true;
+        }
         loss({ code: "INTERACTION_LIMIT_DOC", count: Math.max(1, details.length), bbox: null, mechanism: "M2", severity: "info", reason: `expand-all envelope opened ${details.length} closed <details> statically; JS click-driven tabs/accordions are not simulated` });
       }
       const vpCssH = Math.max(64, document2.documentElement.clientHeight || view.innerHeight || 800);
@@ -7326,9 +7577,17 @@ ${JSON.stringify(items)}`;
       const frames = [];
       const decoded = [];
       const decodeFn = options.decodeFrame || ((dataUrl) => decodeImage(view, dataUrl));
+      let actualCoveredCss = 0;
+      let documentFrameStalled = false;
+      let documentFrameCapHit = false;
+      let vpSeqStoppedByPCap = false;
       if (strategy === "document") {
         let y = 0;
-        while (y < capturedCssHeight - 0.5 && frames.length < 400) {
+        while (y < capturedCssHeight - 0.5) {
+          if (frames.length >= MAX_DOCUMENT_FRAMES) {
+            documentFrameCapHit = true;
+            break;
+          }
           if ((_b = options.shouldCancel) == null ? void 0 : _b.call(options)) throw new Error("CANCELLED");
           const targetScroll = Math.max(0, Math.min(y, capturedCssHeight - vpCssH));
           view.scrollTo(0, targetScroll);
@@ -7337,25 +7596,41 @@ ${JSON.stringify(items)}`;
           if (!frame || !frame.dataUrl || frame.width < 1 || frame.height < 1) throw new Error("TRUSTED_FRAME_INVALID");
           const actualSy = Number.isFinite(frame.scrollY) ? frame.scrollY : targetScroll;
           const vpH = frame.viewportHeight || frame.height / (frame.width / (frame.viewportWidth || cssWidth));
+          if (!Number.isFinite(vpH) || vpH <= 0) throw new Error("TRUSTED_FRAME_INVALID");
           const effHeight = Math.min(vpH, capturedCssHeight - actualSy);
-          if (effHeight <= 0) break;
-          frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: effHeight }));
+          if (effHeight <= 0) {
+            documentFrameStalled = true;
+            break;
+          }
+          frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: vpH, __coveredCss: effHeight }));
           decoded.push(await decodeFn(frame.dataUrl));
           const nextY = actualSy + effHeight;
-          if (nextY <= y + 0.5) break;
+          if (nextY <= y + 0.5 || actualSy > actualCoveredCss + 0.5) {
+            documentFrameStalled = true;
+            break;
+          }
+          actualCoveredCss = Math.min(capturedCssHeight, Math.max(actualCoveredCss, nextY));
           y = nextY;
         }
         view.scrollTo(0, 0);
+        if (documentFrameStalled) throw new Error("TRUSTED_FRAME_STALLED");
       } else {
         const vpH = vpCssH;
-        for (let y = 0; y < capturedCssHeight - 0.5 && frames.length < pCap; y += vpH) {
+        for (let y = 0; y < capturedCssHeight - 0.5; y += vpH) {
+          if (frames.length >= pCap) {
+            vpSeqStoppedByPCap = true;
+            break;
+          }
           if ((_c = options.shouldCancel) == null ? void 0 : _c.call(options)) throw new Error("CANCELLED");
           view.scrollTo(0, y);
           await wait(30);
           const frame = await provider.captureViewport({ scrollX: 0, scrollY: y, width: cssWidth, height: Math.ceil(vpH) });
+          if (!frame || !frame.dataUrl || frame.width < 1 || frame.height < 1) throw new Error("TRUSTED_FRAME_INVALID");
           const actualSy = Number.isFinite(frame.scrollY) ? frame.scrollY : y;
-          const effHeight = Math.min(vpH, capturedCssHeight - actualSy);
-          frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: effHeight }));
+          const origVpH = frame.viewportHeight || frame.height / (frame.width / (frame.viewportWidth || cssWidth)) || vpH;
+          const effHeight = Math.min(origVpH, capturedCssHeight - actualSy);
+          if (effHeight <= 0) break;
+          frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: origVpH, __coveredCss: effHeight }));
           decoded.push(await decodeFn(frame.dataUrl));
         }
         view.scrollTo(0, 0);
@@ -7363,8 +7638,9 @@ ${JSON.stringify(items)}`;
       if (!frames.length) throw new Error("TRUSTED_FRAME_EMPTY");
       const firstScale = frames[0].viewportWidth > 0 ? frames[0].width / frames[0].viewportWidth : 1;
       const pagePixelWidth = Math.max(1, Math.round(cssWidth * firstScale));
+      const coveragePlanCss = strategy === "document" ? Math.max(0, Math.min(capturedCssHeight, actualCoveredCss)) : capturedCssHeight;
       const blankCanvas = document2.createElement("canvas");
-      const stripHeight = Math.max(1, Math.min(32e3, Math.ceil(capturedCssHeight)));
+      const stripHeight = Math.max(1, Math.min(32e3, Math.ceil(coveragePlanCss)));
       blankCanvas.width = 32;
       blankCanvas.height = stripHeight;
       let blankFlags = new Uint8Array(stripHeight);
@@ -7376,7 +7652,14 @@ ${JSON.stringify(items)}`;
           for (let i = 0; i < frames.length; i++) {
             const f = frames[i], img = decoded[i];
             if (!img) continue;
-            bctx.drawImage(img, 0, 0, f.width, f.height, 0, Math.round(f.scrollY), 32, Math.max(1, Math.round(f.viewportHeight)));
+            const drawTopCss = Math.max(0, f.scrollY);
+            const drawBottomCss = Math.min(coveragePlanCss, f.scrollY + f.__coveredCss);
+            if (drawBottomCss <= drawTopCss) continue;
+            const srcYRatio = f.height > 0 ? f.height / Math.max(1e-3, f.viewportHeight) : 1;
+            const srcY = Math.max(0, Math.round((drawTopCss - f.scrollY) * srcYRatio));
+            if (srcY >= f.height) continue;
+            const srcH = Math.max(1, Math.min(Math.round((drawBottomCss - drawTopCss) * srcYRatio), f.height - srcY));
+            bctx.drawImage(img, 0, srcY, f.width, srcH, 0, Math.round(drawTopCss), 32, Math.max(1, Math.round(drawBottomCss - drawTopCss)));
           }
           blankFlags = sampleBlankRows(blankCanvas);
         }
@@ -7387,14 +7670,17 @@ ${JSON.stringify(items)}`;
         return y >= 0 && y < blankFlags.length ? blankFlags[y] === 1 : false;
       };
       let slicesPlan;
+      let sliceFrameMap;
       if (strategy === "viewport-sequence") {
-        slicesPlan = frames.map((f) => ({ top: f.scrollY, height: f.viewportHeight, forced: false }));
+        slicesPlan = frames.map((f) => ({ top: f.scrollY, height: f.__coveredCss, forced: false }));
+        sliceFrameMap = frames.map((_, idx) => idx);
       } else {
         const maxPagePt = Math.min(MAX_PAGE_PT, options.maxPageHeightPt && options.maxPageHeightPt > 0 ? options.maxPageHeightPt : MAX_PAGE_PT);
         const scalePtPerCss = contentWidthPt / cssWidth;
         const maxSliceCssByPage = maxPagePt * 0.999 / Math.max(0.01, scalePtPerCss);
         const sliceCssLimit = Math.max(16, Math.min(idealSliceCssHeight, maxSliceCssByPage));
-        slicesPlan = planRasterSlices(capturedCssHeight, sliceCssLimit, isBlankSourceRow).slices;
+        slicesPlan = planRasterSlices(coveragePlanCss, sliceCssLimit, isBlankSourceRow).slices;
+        sliceFrameMap = slicesPlan.map(() => null);
       }
       const finalDocHeight = Math.ceil(Math.max(
         document2.documentElement.scrollHeight,
@@ -7402,16 +7688,18 @@ ${JSON.stringify(items)}`;
         document2.body.getBoundingClientRect().bottom + view.scrollY
       ));
       const totalObservedDocHeight = Math.max(docHeight, finalDocHeight, 1);
-      const pCapTruncated = slicesPlan.length > pCap;
-      let truncatedByCap = capturedCssHeight < totalObservedDocHeight - 0.5 || pCapTruncated;
-      if (pCapTruncated) {
+      const pCapCountExceeded = slicesPlan.length > pCap;
+      const pCapTruncated = pCapCountExceeded || vpSeqStoppedByPCap;
+      let truncatedByCap = capturedCssHeight < totalObservedDocHeight - 0.5 || pCapTruncated || coveragePlanCss < capturedCssHeight - 0.5;
+      if (slicesPlan.length > pCap) {
         slicesPlan = slicesPlan.slice(0, pCap);
+        sliceFrameMap = sliceFrameMap.slice(0, pCap);
       }
       const lastSlice = slicesPlan[slicesPlan.length - 1];
       const lastEnd = lastSlice ? lastSlice.top + lastSlice.height : 0;
       const effectiveHeightCss = Math.max(1, Math.min(capturedCssHeight, lastEnd > 0 ? lastEnd : capturedCssHeight));
       if (effectiveHeightCss < totalObservedDocHeight - 0.5) truncatedByCap = true;
-      const stopReason = !truncatedByCap ? "complete" : effectiveHeightCss >= hCap - 0.5 ? "h-cap" : pCapTruncated ? "p-cap" : "budget";
+      const stopReason = !truncatedByCap ? "complete" : vpSeqStoppedByPCap ? "p-cap" : effectiveHeightCss >= hCap - 0.5 && !documentFrameCapHit ? "h-cap" : pCapCountExceeded && !documentFrameCapHit ? "p-cap" : "budget";
       if (truncatedByCap) {
         const coveragePct = (Math.min(1, effectiveHeightCss / totalObservedDocHeight) * 100).toFixed(2);
         loss({
@@ -7428,8 +7716,26 @@ ${JSON.stringify(items)}`;
       if (imageFormat === "jpeg") {
         loss({ code: "LOSSY_ENCODING", count: 1, bbox: { x: 0, y: 0, width: cssWidth, height: Math.max(1, effectiveHeightCss) }, mechanism: "M10", severity: "degraded", reason: "Visual-complete pages encoded with JPEG lossy option; E_vis must use measured MAD/delta>8, never assumed lossless" });
       }
-      if (fixedRestores.length) {
-        loss({ code: "ENVELOPE_POLICY_APPLIED", count: fixedRestores.length, bbox: null, mechanism: "M7", severity: "info", reason: `document envelope converted ${fixedRestores.length} fixed elements to in-flow absolute positions so fixed chrome is retained once` });
+      if (fixedRestores.length || stickyRestores.length) {
+        loss({
+          code: "ENVELOPE_POLICY_APPLIED",
+          count: fixedRestores.length + stickyRestores.length,
+          bbox: null,
+          mechanism: "M7",
+          severity: "info",
+          reason: `document envelope converted ${fixedRestores.length} fixed elements to in-flow absolute positions (retained once) and ${stickyRestores.length} sticky elements to in-flow relative positions (top:auto, not repeated per viewport)`
+        });
+      }
+      let wideGamutDetected = Boolean(((_d = options.riskRecord) == null ? void 0 : _d.riskFeatures) && options.riskRecord.riskFeatures.includes("wide-gamut-color"));
+      if (!wideGamutDetected) {
+        try {
+          wideGamutDetected = detectCaptureRisks(document2).wideGamutDetected;
+        } catch (e) {
+          wideGamutDetected = false;
+        }
+      }
+      if (wideGamutDetected) {
+        loss({ code: "WIDE_GAMUT_L2", count: 1, bbox: null, mechanism: "M9", severity: "warn", category: "F5", reason: "Page uses display-p3/rec2020 wide-gamut colours; captured under default sRGB reference with gamut mapping/clipping (L2). Wide-gamut ICC capture remains gated on device+viewer verification." });
       }
       const overlayTexts = collectOverlayTexts(document2, options);
       const overlayForms = collectLayoutFormFields(document2, options);
@@ -7450,122 +7756,177 @@ ${JSON.stringify(items)}`;
       const resources = {};
       const pages = [];
       let blankUniformSlices = 0;
+      let budgetOmittedSlices = 0;
+      let cappedHeadingsForms = 0;
       const sliceCanvas = document2.createElement("canvas");
-      for (let i = 0; i < slicesPlan.length; i++) {
-        if ((_d = options.shouldCancel) == null ? void 0 : _d.call(options)) throw new Error("CANCELLED");
-        const s = slicesPlan[i];
-        if (s.top >= effectiveHeightCss - 0.01) break;
-        const sliceH = Math.round(Math.min(s.height, effectiveHeightCss - s.top) * 1e3) / 1e3;
-        if (sliceH <= 0.5) continue;
-        const pxH = Math.max(1, Math.round(sliceH * firstScale));
-        sliceCanvas.width = pagePixelWidth;
-        sliceCanvas.height = pxH;
-        const ctx = sliceCanvas.getContext("2d");
-        if (!ctx) throw new Error("TRUSTED_SURFACE_UNAVAILABLE");
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
-        for (let fi = 0; fi < frames.length; fi++) {
-          const f = frames[fi];
-          const fEnd = f.scrollY + f.viewportHeight;
-          if (fEnd <= s.top + 1e-3 || f.scrollY >= s.top + sliceH - 1e-3) continue;
-          const overlapTop = Math.max(s.top, f.scrollY);
-          const overlapBottom = Math.min(s.top + sliceH, fEnd);
-          const srcYRatio = f.height > 0 ? f.height / Math.max(1e-3, f.viewportHeight) : 1;
-          const srcXRatio = f.width > 0 ? f.width / Math.max(1, f.viewportWidth || cssWidth) : firstScale;
-          const sy = Math.max(0, Math.round((overlapTop - f.scrollY) * srcYRatio));
-          const sh = Math.max(1, Math.min(f.height - sy, Math.round((overlapBottom - overlapTop) * srcYRatio)));
-          const dy = Math.round((overlapTop - s.top) * firstScale);
-          const dh = Math.max(1, Math.round((overlapBottom - overlapTop) * firstScale));
+      const encodeCanvas = document2.createElement("canvas");
+      try {
+        for (let i = 0; i < slicesPlan.length; i++) {
+          if ((_e = options.shouldCancel) == null ? void 0 : _e.call(options)) throw new Error("CANCELLED");
+          const s = slicesPlan[i];
+          if (s.top >= effectiveHeightCss - 0.01) break;
+          const sliceH = Math.round(Math.min(s.height, effectiveHeightCss - s.top) * 1e3) / 1e3;
+          if (sliceH <= 0.5) continue;
+          const pxH = Math.max(1, Math.round(sliceH * firstScale));
+          sliceCanvas.width = pagePixelWidth;
+          sliceCanvas.height = pxH;
+          const ctx = sliceCanvas.getContext("2d");
+          if (!ctx) throw new Error("TRUSTED_SURFACE_UNAVAILABLE");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
+          const frameIndices = strategy === "viewport-sequence" ? sliceFrameMap[i] !== null && sliceFrameMap[i] !== void 0 ? [sliceFrameMap[i]] : [] : frames.map((_, idx) => idx);
+          for (const fi of frameIndices) {
+            const f = frames[fi];
+            const img = decoded[fi];
+            if (!f || !img) continue;
+            const coveredCss = Math.max(0, Math.min(f.__coveredCss, f.viewportHeight));
+            const fEnd = f.scrollY + coveredCss;
+            if (fEnd <= s.top + 1e-3 || f.scrollY >= s.top + sliceH - 1e-3) continue;
+            const overlapTop = Math.max(s.top, f.scrollY);
+            const overlapBottom = Math.min(s.top + sliceH, fEnd);
+            if (overlapBottom <= overlapTop + 5e-4) continue;
+            const srcYRatio = f.height > 0 ? f.height / Math.max(1e-3, f.viewportHeight) : firstScale;
+            const srcXRatio = f.width > 0 ? f.width / Math.max(1, f.viewportWidth || cssWidth) : firstScale;
+            const sy = Math.max(0, Math.round((overlapTop - f.scrollY) * srcYRatio));
+            if (sy >= f.height) continue;
+            const sh = Math.max(1, Math.min(Math.round((overlapBottom - overlapTop) * srcYRatio), f.height - sy));
+            const dy = Math.max(0, Math.round((overlapTop - s.top) * firstScale));
+            const dh = Math.max(1, Math.round((overlapBottom - overlapTop) * firstScale));
+            try {
+              ctx.drawImage(img, 0, sy, Math.min(f.width, Math.round(cssWidth * srcXRatio)), sh, 0, dy, sliceCanvas.width, dh);
+            } catch (e) {
+            }
+          }
+          let sliceStd = 0;
           try {
-            ctx.drawImage(decoded[fi], 0, sy, Math.min(f.width, Math.round(cssWidth * srcXRatio)), sh, 0, dy, sliceCanvas.width, dh);
+            const data = ctx.getImageData(0, 0, sliceCanvas.width, sliceCanvas.height).data;
+            let sum = 0, sumSq = 0, n = 0;
+            for (let p = 0; p < data.length; p += 64) {
+              const luma = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
+              sum += luma;
+              sumSq += luma * luma;
+              n++;
+            }
+            const mean = n ? sum / n : 0;
+            sliceStd = n ? Math.sqrt(Math.max(0, sumSq / n - mean * mean)) : 0;
+            if (sliceStd < 1) blankUniformSlices++;
           } catch (e) {
           }
-        }
-        let sliceStd = 0;
-        try {
-          const data = ctx.getImageData(0, 0, sliceCanvas.width, sliceCanvas.height).data;
-          let sum = 0, sumSq = 0, n = 0;
-          for (let p = 0; p < data.length; p += 64) {
-            const luma = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
-            sum += luma;
-            sumSq += luma * luma;
-            n++;
-          }
-          const mean = n ? sum / n : 0;
-          sliceStd = n ? Math.sqrt(Math.max(0, sumSq / n - mean * mean)) : 0;
-          if (sliceStd < 1) blankUniformSlices++;
-        } catch (e) {
-        }
-        const dataUrl = imageFormat === "jpeg" ? sliceCanvas.toDataURL("image/jpeg", options.jpegQuality || 0.85) : sliceCanvas.toDataURL("image/png");
-        const comma = dataUrl.indexOf(",");
-        const base642 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-        const ref = `img://raster-${i}`;
-        resources[ref] = { mime: imageFormat === "jpeg" ? "image/jpeg" : "image/png", data: base642 };
-        const underlay = [];
-        for (const t of overlayTexts) {
-          const docY = t.__docTop;
-          if (docY < s.top - 0.5 || docY >= s.top + sliceH - 0.5) continue;
-          const copy = __spreadValues({}, t);
-          delete copy.__docTop;
-          const localY = Math.max(0, docY - s.top);
-          const localH = Math.min(t.height, sliceH - localY);
-          if (localH < 1) continue;
-          copy.y = Math.round(localY * 1e3) / 1e3;
-          copy.height = Math.round(localH * 1e3) / 1e3;
-          underlay.push(copy);
-        }
-        const pageHeadings = [];
-        for (const h of headings) {
-          if (h.docY < s.top - 0.5 || h.docY >= s.top + sliceH) continue;
-          pageHeadings.push({ level: h.level, text: h.text, y: Math.round(Math.max(0, Math.min(sliceH, h.docY - s.top)) * 1e3) / 1e3 });
-        }
-        const formFields = [];
-        const usedFormNames = /* @__PURE__ */ new Set();
-        for (const item of overlayForms.items) {
-          if (item.docY < s.top - 0.5 || item.docY >= s.top + sliceH) continue;
-          let name = item.field.name;
-          let suffix = 2;
-          while (usedFormNames.has(name)) name = `${item.field.name.slice(0, 110)}__${suffix++}`;
-          usedFormNames.add(name);
-          const localY = Math.max(0, item.docY - s.top);
-          formFields.push(__spreadProps(__spreadValues({}, item.field), {
-            name,
-            rect: {
-              x: item.field.rect.x,
-              y: Math.round(localY * 1e3) / 1e3,
-              width: Math.min(item.field.rect.width, cssWidth),
-              height: Math.round(Math.max(0.5, Math.min(item.heightCss, sliceH - localY)) * 1e3) / 1e3
+          const encoded = encodeSliceImageWithinBudget(sliceCanvas, encodeCanvas, imageFormat, options.jpegQuality || 0.85);
+          const ref = `img://raster-${i}`;
+          let rasterPlaced = false;
+          if (encoded.resource) {
+            resources[ref] = encoded.resource;
+            rasterPlaced = true;
+            if (encoded.reencodedForBudget) {
+              loss({
+                code: "LOSSY_ENCODING",
+                count: 1,
+                bbox: { x: 0, y: Math.round(s.top * 1e3) / 1e3, width: cssWidth, height: sliceH },
+                mechanism: "M10",
+                severity: "degraded",
+                sliceIndex: i,
+                reason: `Slice ${i} exceeded 5 MiB at original encoding; re-encoded${encoded.quality !== null ? ` at JPEG quality ${encoded.quality}` : " as PNG"} with bitmap pixel scale ${encoded.pixelRatio} (spatial downsampling/lossy compression; sourceWidth/sourceHeight and CSS box unchanged via fit=fill)`
+              });
             }
-          }));
+          } else {
+            budgetOmittedSlices++;
+            loss({
+              code: "BUDGET_IMAGE_BYTES",
+              count: 1,
+              bbox: { x: 0, y: Math.round(s.top * 1e3) / 1e3, width: cssWidth, height: sliceH },
+              mechanism: "M5",
+              severity: "degraded",
+              sliceIndex: i,
+              reason: `Slice ${i} raster bitmap still exceeds 5 MiB (Limits.IMAGE_BYTES) after JPEG quality reduction and bitmap downsampling; raster image element and resource omitted to avoid App 413 IMAGE_LIMIT_EXCEEDED`
+            });
+            warnings.push(`\u5207\u7247 ${i} \u964D\u8D28\u4E0E\u964D\u91C7\u6837\u540E\u4ECD\u8D85\u8FC7\u5355\u56FE 5 MiB \u4E0A\u9650\uFF0C\u5DF2\u7701\u7565\u6805\u683C\u56FE\u5143\u7D20\u4E0E\u8D44\u6E90\u5E76\u8BB0 BUDGET_IMAGE_BYTES \u8D26\u672C\uFF08attestation \u975E PASS\uFF09`);
+          }
+          const underlay = [];
+          for (const t of overlayTexts) {
+            const docY = t.__docTop;
+            if (docY < s.top - 0.5 || docY >= s.top + sliceH - 0.5) continue;
+            if (t.x >= cssWidth - 0.5) continue;
+            const copy = __spreadValues({}, t);
+            delete copy.__docTop;
+            const localY = Math.max(0, docY - s.top);
+            const localH = Math.min(t.height, sliceH - localY);
+            if (localH < 1) continue;
+            copy.y = Math.round(localY * 1e3) / 1e3;
+            copy.height = Math.round(localH * 1e3) / 1e3;
+            copy.width = Math.max(1, Math.round(Math.min(t.width, cssWidth - t.x) * 1e3) / 1e3);
+            underlay.push(copy);
+          }
+          const pageHeadings = [];
+          for (const h of headings) {
+            if (h.docY < s.top - 0.5 || h.docY >= s.top + sliceH) continue;
+            if (pageHeadings.length >= 200) {
+              cappedHeadingsForms++;
+              continue;
+            }
+            pageHeadings.push({ level: h.level, text: h.text, y: Math.round(Math.max(0, Math.min(sliceH, h.docY - s.top)) * 1e3) / 1e3 });
+          }
+          const formFields = [];
+          const usedFormNames = /* @__PURE__ */ new Set();
+          for (const item of overlayForms.items) {
+            if (item.docY < s.top - 0.5 || item.docY >= s.top + sliceH) continue;
+            if (formFields.length >= 200) {
+              cappedHeadingsForms++;
+              continue;
+            }
+            let name = item.field.name;
+            let suffix = 2;
+            while (usedFormNames.has(name)) name = `${item.field.name.slice(0, 110)}__${suffix++}`;
+            usedFormNames.add(name);
+            const localY = Math.max(0, Math.min(sliceH - 0.5, item.docY - s.top));
+            const fx = Math.max(0, Math.min(Math.max(0, cssWidth - 1), item.field.rect.x));
+            const fw = Math.max(0.5, Math.min(item.field.rect.width, cssWidth - fx));
+            formFields.push(__spreadProps(__spreadValues({}, item.field), {
+              name,
+              rect: {
+                x: Math.round(fx * 1e3) / 1e3,
+                y: Math.round(localY * 1e3) / 1e3,
+                width: Math.round(fw * 1e3) / 1e3,
+                height: Math.round(Math.max(0.5, Math.min(item.heightCss, sliceH - localY)) * 1e3) / 1e3
+              }
+            }));
+          }
+          if (s.forced && strategy !== "viewport-sequence") {
+            const cutY = Math.max(0, Math.round(Math.min(s.top + sliceH, Math.max(0, effectiveHeightCss - 1)) * 1e3) / 1e3);
+            loss({
+              code: "FORCED_SPLIT",
+              count: 1,
+              bbox: { x: 0, y: cutY, width: cssWidth, height: 1 },
+              mechanism: "M6",
+              severity: "warn",
+              sliceIndex: i,
+              reason: `Forced raster slice cut at document y=${cutY}px (after ${Math.round(sliceH)}px slice) because no blank row existed before page-height limit`
+            });
+          }
+          pages.push({ blocks: [{
+            type: "layout",
+            sourceWidth: cssWidth,
+            sourceHeight: sliceH,
+            elements: [
+              ...underlay,
+              ...rasterPlaced ? [{ type: "image", ref, x: 0, y: 0, width: cssWidth, height: sliceH, role: "raster", fit: "fill", radius: 0 }] : []
+            ],
+            links: linkLayout.links[i] || [],
+            destinations: linkLayout.destinations[i] || [],
+            headings: pageHeadings,
+            formFields
+          }] });
+          (_f = options.onProgress) == null ? void 0 : _f.call(options, i + 1, slicesPlan.length, "pages");
         }
-        if (s.forced && strategy !== "viewport-sequence") {
-          loss({
-            code: "FORCED_SPLIT",
-            count: 1,
-            bbox: { x: 0, y: Math.max(0, s.top), width: cssWidth, height: 1 },
-            mechanism: "M6",
-            severity: "warn",
-            sliceIndex: i,
-            reason: `Forced raster slice cut after ${Math.round(sliceH)}px because no blank row existed before page-height limit`
-          });
-        }
-        pages.push({ blocks: [{
-          type: "layout",
-          sourceWidth: cssWidth,
-          sourceHeight: sliceH,
-          elements: [
-            ...underlay,
-            { type: "image", ref, x: 0, y: 0, width: cssWidth, height: sliceH, role: "raster", fit: "fill", radius: 0 }
-          ],
-          links: linkLayout.links[i] || [],
-          destinations: linkLayout.destinations[i] || [],
-          headings: pageHeadings,
-          formFields
-        }] });
-        (_e = options.onProgress) == null ? void 0 : _e.call(options, i + 1, slicesPlan.length, "pages");
+      } finally {
+        sliceCanvas.width = 1;
+        sliceCanvas.height = 1;
+        encodeCanvas.width = 1;
+        encodeCanvas.height = 1;
       }
-      sliceCanvas.width = 1;
-      sliceCanvas.height = 1;
+      if (cappedHeadingsForms > 0) {
+        loss({ code: "PAGE_BUDGET_REACHED", count: cappedHeadingsForms, bbox: null, mechanism: "M5", severity: "warn", reason: `${cappedHeadingsForms} raster overlay headings/form fields exceeded 200-per-page limit and were omitted` });
+      }
       if (!pages.length) throw new Error("EMPTY_PAGE");
       const coverageRatio = totalObservedDocHeight > 0 ? Math.min(1, effectiveHeightCss / totalObservedDocHeight) : 1;
       const envelope = buildDefaultEnvelope({
@@ -7581,7 +7942,7 @@ ${JSON.stringify(items)}`;
       });
       const finalLosses = finalizeLosses(losses);
       const attestation = {
-        status: "NOT_RUN",
+        status: budgetOmittedSlices > 0 ? "PARTIAL" : "NOT_RUN",
         scope: "reference-raster",
         referenceRasterizer: "",
         dpi: 0,
@@ -7601,7 +7962,7 @@ ${JSON.stringify(items)}`;
           version: 4,
           meta: {
             title: document2.title.trim().slice(0, 300) || "Untitled",
-            sourceUrl: ((_f = document2.location) == null ? void 0 : _f.href) || "",
+            sourceUrl: ((_g = document2.location) == null ? void 0 : _g.href) || "",
             createdAt: (/* @__PURE__ */ new Date()).toISOString(),
             layout: "visual-complete",
             captureMode: "visual-complete",
@@ -7625,8 +7986,27 @@ ${JSON.stringify(items)}`;
         } catch (e) {
         }
       }
+      for (let i = stickyRestores.length - 1; i >= 0; i--) {
+        try {
+          stickyRestores[i]();
+        } catch (e) {
+        }
+      }
+      for (let i = uiRestores.length - 1; i >= 0; i--) {
+        try {
+          uiRestores[i]();
+        } catch (e) {
+        }
+      }
+      for (let i = detailsRestores.length - 1; i >= 0; i--) {
+        try {
+          detailsRestores[i].el.open = detailsRestores[i].open;
+        } catch (e) {
+        }
+      }
       view.scrollTo(0, 0);
       if (freezeStyle.parentNode) freezeStyle.parentNode.removeChild(freezeStyle);
+      if (uiHideStyle.parentNode) uiHideStyle.parentNode.removeChild(uiHideStyle);
     }
   }
 
@@ -7806,7 +8186,7 @@ ${JSON.stringify(items)}`;
     for (let attempt = 0; attempt < 2; attempt++) {
       const raw = promptFn(message, defaultAnswer);
       if (raw === void 0) throw new Error("MODE_PROMPT_REQUIRED");
-      if (raw === null) return null;
+      if (Object.is(raw, null)) return null;
       const value = String(raw).trim().toLowerCase();
       if (value === "1" || value === "semantic") return { mode: "semantic" };
       if (value === "2" || value === "visual-complete" || value === "visual") return { mode: "visual-complete" };
@@ -8166,6 +8546,7 @@ ${JSON.stringify(items)}`;
       try {
         return await Promise.race([
           (async () => {
+            var _a2;
             const preparation = await this.preparePageFn(document, { shouldCancel });
             this.checkpoint();
             const pendingPlaceholders = preparation && typeof preparation.pendingPlaceholders === "number" ? preparation.pendingPlaceholders : 0;
@@ -8188,7 +8569,7 @@ ${JSON.stringify(items)}`;
               semanticLimitCodes: []
             };
             const attachPrint = (extracted) => {
-              var _a2;
+              var _a3;
               extracted.contract.version = 4;
               extracted.contract.meta.print = {
                 paper: print.paper,
@@ -8197,12 +8578,9 @@ ${JSON.stringify(items)}`;
                 pageRange: print.pageRange
               };
               extracted.contract.meta.scriptVersion = SCRIPT_VERSION;
-              extracted.contract.meta.sourceUrl = safeSourceUrl(extracted.contract.meta.sourceUrl || ((_a2 = document.location) == null ? void 0 : _a2.href) || "");
+              extracted.contract.meta.sourceUrl = safeSourceUrl(extracted.contract.meta.sourceUrl || ((_a3 = document.location) == null ? void 0 : _a3.href) || "");
               extracted.contract.meta.risk = activeRiskRecord;
-              extracted.contract.meta.envelope = buildDefaultEnvelope(__spreadProps(__spreadValues({}, extracted.contract.meta.envelope || {}), {
-                strategy: envelopeStrategy,
-                interactionState
-              }));
+              extracted.contract.meta.envelope = buildDefaultEnvelope(extracted.contract.meta.envelope || {});
               if (preparationWarnings.length) extracted.warnings.push(...preparationWarnings);
               return extracted;
             };
@@ -8246,9 +8624,43 @@ ${JSON.stringify(items)}`;
             activeRiskRecord = buildModeRiskRecord(assessment, chosenMode, promptShown, choiceSource, limitationsPresented);
             if (chosenMode === "article") {
               this.status("\u6B63\u5728\u91CD\u6392\u6B63\u6587\u2026");
-              const extracted = this.extractDocumentFn(document);
-              if (!extracted.contract.pages.some((page) => page.blocks.length > 0)) throw new Error("EMPTY_PAGE");
-              return attachPrint(extracted);
+              const openedDetails = [];
+              if (interactionState === "expand-all") {
+                for (const item of Array.from(document.querySelectorAll("details:not([open])")).slice(0, 500)) {
+                  const d = item;
+                  try {
+                    d.open = true;
+                    openedDetails.push(d);
+                  } catch (e) {
+                  }
+                }
+              }
+              try {
+                const extracted = this.extractDocumentFn(
+                  document,
+                  ((_a2 = document.location) == null ? void 0 : _a2.href) || "",
+                  interactionState === "expand-all" ? { interactionState: "expand-all" } : void 0
+                );
+                if (!extracted.contract.pages.some((page) => page.blocks.length > 0)) throw new Error("EMPTY_PAGE");
+                if (interactionState === "expand-all") {
+                  pushContractLoss(extracted, {
+                    code: "INTERACTION_LIMIT_DOC",
+                    count: Math.max(1, openedDetails.length),
+                    bbox: null,
+                    mechanism: "M2",
+                    severity: "info",
+                    reason: `Article expand-all opened ${openedDetails.length} closed <details> before reflow extraction and restored DOM afterwards; JS-driven tabs/accordions are not simulated`
+                  });
+                }
+                return attachPrint(extracted);
+              } finally {
+                for (const d of openedDetails) {
+                  try {
+                    d.open = false;
+                  } catch (e) {
+                  }
+                }
+              }
             }
             if (chosenMode === "visual-complete") {
               this.status("\u6B63\u5728\u901A\u8FC7\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\u6355\u83B7\u89C6\u89C9\u5B8C\u5907\u9875\u9762\u2026");
