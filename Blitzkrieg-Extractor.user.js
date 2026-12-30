@@ -806,8 +806,9 @@
     const droppedTotal = budgetDrops + pageDrops;
     return { droppedByBudget: budgetDrops, droppedByPageLimit: pageDrops, droppedTotal };
   }
-  function extractDocument(document2, sourceUrl = ((_a) => (_a = document2.location) == null ? void 0 : _a.href)() || "", options) {
-    var _a2, _b;
+  function extractDocument(document2, sourceUrlInput, options) {
+    var _a, _b;
+    const sourceUrl = sourceUrlInput === void 0 ? (document2.location ? document2.location.href : "") || "" : sourceUrlInput;
     hiddenCache = /* @__PURE__ */ new WeakMap();
     const root = selectArticle(document2);
     const blocks = [];
@@ -830,11 +831,11 @@
       for (const block of paragraphBlocksFromRuns(runs)) pushBlock(block);
     };
     const emitTable = (element) => {
-      var _a3;
+      var _a2;
       const rawRows = Array.from(element.querySelectorAll("tr")).filter((row) => row.closest("table") === element).map(
         (row) => Array.from(row.querySelectorAll("th,td")).filter((cell) => cell.closest("tr") === row).map((cell) => (cell.textContent || "").trim())
       ).filter((row) => row.length > 0);
-      const width = Math.min(((_a3 = rawRows[0]) == null ? void 0 : _a3.length) || 0, MAX_ARTICLE_TABLE_COLS);
+      const width = Math.min(((_a2 = rawRows[0]) == null ? void 0 : _a2.length) || 0, MAX_ARTICLE_TABLE_COLS);
       if (width < 1) return;
       const rows = rawRows.map((row) => row.slice(0, width).concat(Array(Math.max(0, width - row.length)).fill("")).map((cell) => cell.slice(0, MAX_ARTICLE_CELL_CHARS)));
       const headerRow = element.querySelector("th") !== null && rows.length > 0;
@@ -933,7 +934,7 @@
     if (retained < emitted || droppedTotal > 0) {
       warnings.push(`\u6B63\u6587\u8D85\u957F\u5DF2\u622A\u65AD\uFF1A\u539F\u751F\u9875\u6570/\u5757\u6570\u4E0A\u9650\u5185\u4FDD\u7559\u524D ${retained} \u4E2A\u5185\u5BB9\u5757\uFF08\u539F\u63D0\u53D6 ${emitted} \u5757\uFF09`);
     }
-    const title = ((_b = (_a2 = root.querySelector("h1")) == null ? void 0 : _a2.textContent) == null ? void 0 : _b.trim()) || document2.title.trim() || "Untitled";
+    const title = ((_b = (_a = root.querySelector("h1")) == null ? void 0 : _a.textContent) == null ? void 0 : _b.trim()) || document2.title.trim() || "Untitled";
     const truncated = retained < emitted || droppedTotal > 0;
     const losses = [];
     if (truncated) {
@@ -1269,7 +1270,7 @@
     }
     return revealed;
   }
-  var OWN_UI_SELECTOR = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  var OWN_UI_SELECTOR = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style,#pdf-blitzkrieg-limitations";
   async function preparePage(document2, overrides = {}) {
     const options = __spreadValues(__spreadValues({}, defaults), overrides);
     const view = document2.defaultView;
@@ -1365,7 +1366,7 @@
   var XHTML_NS = "http://www.w3.org/1999/xhtml";
   var SVG_NS = "http://www.w3.org/2000/svg";
   var TRANSPARENT_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNgYGBgAAAABQABeqhXUAAAAABJRU5ErkJggg==";
-  var OWN_UI = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  var OWN_UI = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style,#pdf-blitzkrieg-limitations";
   var HIDDEN_SELECTOR = "[hidden],[inert],script,style,noscript,iframe,object,embed";
   function normalizedText(value) {
     return value.replace(/\s+/g, " ").trim();
@@ -1812,6 +1813,8 @@
   }
   function textNodeLines(document2, node, options) {
     var _a, _b;
+    const contextEl = options.contextElement || node.parentElement;
+    if (!contextEl) return { lines: [], complete: false };
     const value = node.textContent || "";
     const range = document2.createRange();
     const rectangles = () => Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
@@ -1858,7 +1861,7 @@
     let cssFontSize = 16;
     let directionRtl = false;
     try {
-      const style = (_a = document2.defaultView) == null ? void 0 : _a.getComputedStyle(node.parentElement);
+      const style = (_a = document2.defaultView) == null ? void 0 : _a.getComputedStyle(contextEl);
       const parsed = Number.parseFloat((style == null ? void 0 : style.fontSize) || "");
       if (Number.isFinite(parsed) && parsed > 0) cssFontSize = parsed;
       directionRtl = (style == null ? void 0 : style.direction) === "rtl";
@@ -1881,7 +1884,7 @@
     };
     const cssDrawsEllipsis = () => {
       var _a2;
-      let current = node.parentElement;
+      let current = contextEl;
       let lineClamped = false;
       let ellipsis = false;
       while (current) {
@@ -1902,13 +1905,13 @@
       return ellipsis || lineClamped;
     };
     const appendEllipsisIfClamped = () => {
-      if (!lines.length || !node.parentElement || !lineIndexSpans.length) return;
+      if (!lines.length || !lineIndexSpans.length) return;
       let globalLast = value.length - 1;
       while (globalLast >= 0 && /\s/.test(value[globalLast])) globalLast--;
       if (lastEmittedNonSpace < 0 || lastEmittedNonSpace >= globalLast || !overflowHiddenText) return;
       const last = lines[lines.length - 1];
       if (/…$|\.\.\.$/.test(last.text)) return;
-      const clipBox = ancestorOverflowClipBox(document2, node.parentElement);
+      const clipBox = ancestorOverflowClipBox(document2, contextEl);
       const maxW = clipBox.right - last.rect.left;
       if (!Number.isFinite(maxW) || maxW < cssFontSize * 1.4) return;
       const [spanStart, spanEnd] = lineIndexSpans[lineIndexSpans.length - 1];
@@ -1951,12 +1954,12 @@
     };
     const pushLine = (from, to, rects, refCenter, lineStep, fallbackChar) => {
       const baseText = normalizedText(value.slice(from, to));
-      if (!baseText || !node.parentElement) return;
+      if (!baseText) return;
       const tolerance = Math.max(2, lineStep * 0.65);
       const kept = rects.filter((rect2) => Math.abs(centerY(rect2) - refCenter) <= tolerance);
       const usable = kept.length ? kept : fallbackChar ? [fallbackChar] : rects.slice(0, 1);
       if (!usable.length) return;
-      const rect = unionClippedLineRect(document2, node.parentElement, usable);
+      const rect = unionClippedLineRect(document2, contextEl, usable);
       if (!rect) {
         overflowHiddenText = true;
         return;
@@ -2092,7 +2095,7 @@
       }
       let fontSize = initial[0].height || 16;
       try {
-        const parsed = Number.parseFloat(((_b = document2.defaultView) == null ? void 0 : _b.getComputedStyle(node.parentElement).fontSize) || "");
+        const parsed = Number.parseFloat(((_b = document2.defaultView) == null ? void 0 : _b.getComputedStyle(contextEl).fontSize) || "");
         if (Number.isFinite(parsed) && parsed > 0) fontSize = parsed;
       } catch (e) {
       }
@@ -2332,7 +2335,7 @@
       if (end > top) slices.push({ top, height: end - top });
       top = end;
     }
-    return { slices, truncated: effectiveHeight < height - 1 || top < effectiveHeight - 1 };
+    return { slices, truncated: effectiveHeight < height || top < effectiveHeight - 1 };
   }
   function boundariesOf(document2, width, ratio = PDF_CONTENT_RATIO, options) {
     const view = document2.defaultView;
@@ -3354,7 +3357,7 @@
   var MAX_STRUCTURED_DESTINATIONS_PER_PAGE = 500;
   var MAX_LINK_URI_CHARS = 8192;
   var MAX_STRUCTURED_TEXT_LINE_CHARS = 2e3;
-  var OWN_UI2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  var OWN_UI2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style,#pdf-blitzkrieg-limitations";
   function truncateUtf162(value, max) {
     if (value.length <= max) return value;
     const sliced = value.slice(0, max);
@@ -3482,7 +3485,7 @@
       if (end < sourceHeight - 0.01 && cutsTextLine(end)) {
         const idx = upperBoundTop(end);
         const span = idx >= 0 ? merged[idx] : null;
-        const safeTop = span ? Math.floor(span.top) : NaN;
+        const safeTop = span ? Math.floor(span.top) : Number.NaN;
         if (Number.isFinite(safeTop) && safeTop > pageTop + 0.5 && safeTop <= pageTop + idealHeight) end = safeTop;
       }
       if (end - pageTop <= 1e-6) end = Math.min(sourceHeight, pageTop + idealHeight);
@@ -3540,7 +3543,7 @@
       }
       if (bestCut === null) return null;
       previous.height = bestCut - previous.top;
-      sliceForcedFlags[slices.length - 1] = false;
+      sliceForcedFlags[slices.length - 1] = softCut(bestCut).cuts;
       return bestCut;
     };
     while (top < sourceHeight - 1e-3 && slices.length < limit) {
@@ -3583,7 +3586,7 @@
         }
         if (retreat !== null && retreat > top + 1 && !cutsTextLine(retreat)) {
           end = retreat;
-          forced = false;
+          forced = softCut(retreat).cuts;
         }
       }
       end = Math.min(end, top + idealHeight, sourceHeight);
@@ -3598,14 +3601,13 @@
           continue;
         }
       }
-      if (countCutSpans(end) > 0) forced = false;
       slices.push({ top, height: end - top });
       sliceForcedFlags.push(forced);
       top = end;
     }
     let linesCut = 0;
     const forcedCuts = [];
-    for (let i = 0; i < slices.length - 1; i++) {
+    for (let i = 0; i < slices.length; i++) {
       const cutY = slices[i].top + slices[i].height;
       linesCut += countCutSpans(cutY);
       if (sliceForcedFlags[i] && cutY < sourceHeight - 0.5) forcedCuts.push({ sliceIndex: i, y: cutY });
@@ -3615,6 +3617,42 @@
   }
   function rounded2(value) {
     return Math.round(value * 1e3) / 1e3;
+  }
+  function shadowTextBudgetLedgerEntries(nodeCapOmitted, incompleteLayoutCount, charTruncatedCount) {
+    const out = [];
+    if (nodeCapOmitted > 0) out.push({
+      code: "PAGE_BUDGET_REACHED",
+      count: nodeCapOmitted,
+      reason: `${nodeCapOmitted} open shadow DOM text nodes omitted after 2000-per-shadow-root node cap`,
+      warning: `open shadow \u6587\u672C\u8282\u70B9\u8D85\u51FA\u5355\u6839 2000 \u4E0A\u9650\uFF0C\u5DF2\u7701\u7565 ${nodeCapOmitted} \u6761\u5E76\u8BB0 PAGE_BUDGET_REACHED\uFF08attestation=PARTIAL\uFF09`
+    });
+    if (incompleteLayoutCount > 0) out.push({
+      code: "PAGE_BUDGET_REACHED",
+      count: incompleteLayoutCount,
+      reason: `${incompleteLayoutCount} open shadow text nodes had incomplete line layout and may lose content`,
+      warning: `open shadow \u6587\u672C\u884C\u5E03\u5C40\u4E0D\u5B8C\u6574 ${incompleteLayoutCount} \u5904\uFF0C\u5DF2\u8BB0 PAGE_BUDGET_REACHED\uFF08attestation=PARTIAL\uFF09`
+    });
+    if (charTruncatedCount > 0) out.push({
+      code: "PAGE_BUDGET_REACHED",
+      count: charTruncatedCount,
+      reason: `${charTruncatedCount} open shadow text lines exceeded 2000 UTF-16 char line cap and were truncated`,
+      warning: `open shadow \u6587\u672C\u884C\u8D85\u51FA 2000 \u5B57\u7B26\u4E0A\u9650\u5DF2\u622A\u65AD ${charTruncatedCount} \u884C\uFF08PAGE_BUDGET_REACHED\uFF0Cattestation=PARTIAL\uFF09`
+    });
+    return out;
+  }
+  function ownerSliceIndexInSlices(slices, docY) {
+    if (!slices.length) return -1;
+    let lo = 0, hi = slices.length - 1, ans = -1;
+    while (lo <= hi) {
+      const mid = lo + hi >> 1;
+      if (slices[mid].top <= docY) {
+        ans = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    if (ans < 0) return 0;
+    const upper = ans + 1 < slices.length ? slices[ans + 1].top : slices[ans].top + slices[ans].height;
+    return docY < upper ? ans : -1;
   }
   function clampStructuredRect(rect, clip) {
     const left = Math.max(rect.x, clip.x);
@@ -3967,6 +4005,7 @@ ${JSON.stringify(items)}`;
         noteSkip("anchor omitted with overlapping fixed overlay", anchor);
         continue;
       }
+      if (options.linkFilter && !options.linkFilter(anchor)) continue;
       if (!visibleTextParent(anchor, view, { ignoreAriaHidden: options.ignoreAriaHidden })) continue;
       const anchorStyle = view.getComputedStyle(anchor);
       if (anchorStyle.pointerEvents === "none" || anchor.getAttribute("aria-disabled") === "true") {
@@ -4014,7 +4053,7 @@ ${JSON.stringify(items)}`;
             destinationTargets.set(target, destination);
             destinations.push({
               id: destination,
-              y: rounded2(Math.max(0, Math.min(sourceHeight, targetRect.top + view.scrollY)))
+              y: rounded2(Math.max(0, targetRect.top + view.scrollY))
             });
           }
           action = { type: "goto", destination };
@@ -4109,33 +4148,72 @@ ${JSON.stringify(items)}`;
     const view = document2.defaultView;
     const items = [];
     const unsupported = [];
-    if (!view) return { items, unsupported };
+    const textFieldElements = [];
+    const itemElements = [];
+    let quotaOmittedControls = 0;
+    if (!view) return { items, unsupported, textFieldElements, itemElements, quotaOmittedControls };
     const cleanVal = (raw) => String(raw || "").replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, "").slice(0, 2e3);
+    const pushItem = (entry, textEl) => {
+      if (items.length >= 2e3) {
+        quotaOmittedControls++;
+        return;
+      }
+      items.push(entry);
+      itemElements.push(textEl || null);
+      if (textEl) textFieldElements.push(textEl);
+    };
     const radioGroups = /* @__PURE__ */ new Map();
-    const controls = Array.from(document2.querySelectorAll("input,textarea,select")).slice(0, 2e3);
+    const controls = Array.from(document2.querySelectorAll("input,textarea,select"));
     const canvasWidth = Math.max(64, Math.ceil(Math.max(((_a = document2.documentElement) == null ? void 0 : _a.scrollWidth) || 0, ((_b = document2.body) == null ? void 0 : _b.scrollWidth) || 0, view.innerWidth || 390)));
     let index = 0;
     for (const el of controls) {
       checkpoint2(options);
       index++;
       if (el.closest(OWN_UI2) || el.disabled) continue;
-      if (!visibleTextParent(el, view)) continue;
+      if (el.tagName === "INPUT" && (el.type || "text").toLowerCase() === "hidden") continue;
+      if (!visibleTextParent(el, view, { ignoreAriaHidden: Boolean(options.ignoreAriaHidden) })) continue;
       const r = el.getBoundingClientRect();
       if (!(r.width >= 6 && r.height >= 6)) continue;
-      const left = Math.max(0, Math.min(Math.max(0, canvasWidth - 1), r.left + view.scrollX));
+      const visBox = visibleElementClipBox(document2, el);
+      if (!visBox) {
+        const safeX = rounded2(Math.max(0, Math.min(Math.max(0, canvasWidth - 1), r.left + view.scrollX)));
+        unsupported.push({
+          bbox: { x: safeX, y: Math.max(0, rounded2(r.top + view.scrollY)), width: 1, height: Math.max(1, rounded2(r.height)) },
+          reason: "Form control fully clipped by ancestor overflow area; omitted"
+        });
+        continue;
+      }
+      const rawLeft = visBox.left + view.scrollX;
+      const rawRight = visBox.right + view.scrollX;
+      const ix0 = Math.max(0, rawLeft);
+      const ix1 = Math.min(canvasWidth, rawRight);
+      const docY = visBox.top + view.scrollY;
+      const heightCss = Math.max(0, visBox.bottom - visBox.top);
+      if (ix1 - ix0 < 0.5) {
+        const safeX = rounded2(Math.max(0, Math.min(Math.max(0, canvasWidth - 1), rawLeft)));
+        unsupported.push({
+          bbox: { x: safeX, y: Math.max(0, rounded2(docY)), width: 1, height: Math.max(1, rounded2(heightCss)) },
+          reason: "Form control outside horizontal page bounds; omitted"
+        });
+        continue;
+      }
+      const boxX = rounded2(ix0);
       const bbox = {
-        x: rounded2(left),
-        y: Math.max(0, rounded2(r.top + view.scrollY)),
-        width: Math.max(1, Math.min(canvasWidth - left, Math.round(r.width))),
-        height: Math.max(1, Math.round(r.height))
+        x: boxX,
+        y: Math.max(0, rounded2(docY)),
+        width: Math.min(Math.max(0.5, canvasWidth - boxX), Math.max(0.5, rounded2(ix1 - ix0))),
+        height: Math.max(1, Math.round(heightCss))
       };
       const rawName = (el.getAttribute("name") || el.getAttribute("id") || "").replace(/[^A-Za-z0-9_.:-]/g, "_");
       const name = /^[A-Za-z0-9_.:-]{1,128}$/.test(rawName) ? rawName : `field_${index}`;
       const label = cleanSingleLine(el.getAttribute("aria-label") || el.title || "", 200, "");
       const base = __spreadValues({ name, rect: bbox }, label ? { label } : {});
-      const docY = r.top + view.scrollY;
       if (el.tagName === "SELECT") {
         const sel = el;
+        if (sel.multiple) {
+          unsupported.push({ bbox, reason: "Multi-select dropdown can hold multiple selected values; visual appearance retained, not exported as single-value dropdown field" });
+          continue;
+        }
         const opts = [];
         for (const o of Array.from(sel.options || [])) {
           const val = cleanVal(o.value || o.textContent || "").trim().slice(0, 500);
@@ -4143,24 +4221,24 @@ ${JSON.stringify(items)}`;
         }
         const current = cleanVal(sel.value || "");
         if (opts.length > 0 && current && opts.includes(current)) {
-          items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "dropdown", value: current, options: opts }), docY, heightCss: r.height });
+          pushItem({ field: __spreadProps(__spreadValues({}, base), { fieldType: "dropdown", value: current, options: opts }), docY, heightCss });
         } else {
           unsupported.push({ bbox, reason: "Dropdown current value is not among safely exportable options; appearance kept, no partial form field emitted" });
         }
       } else if (el.tagName === "TEXTAREA") {
-        items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "text", value: cleanVal(el.value || "") }), docY, heightCss: r.height });
+        pushItem({ field: __spreadProps(__spreadValues({}, base), { fieldType: "text", value: cleanVal(el.value || "") }), docY, heightCss }, el);
       } else {
         const input = el;
         const type = (input.type || "text").toLowerCase();
         if (type === "checkbox") {
-          items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "checkbox", value: input.checked ? "true" : "false" }), docY, heightCss: r.height });
+          pushItem({ field: __spreadProps(__spreadValues({}, base), { fieldType: "checkbox", value: input.checked ? "true" : "false" }), docY, heightCss });
         } else if (type === "radio") {
           const key = input.name || name;
           const existing = radioGroups.get(key);
           if (existing) existing.count++;
           else radioGroups.set(key, { bbox, count: 1 });
         } else if (["text", "search", "email", "url", "tel", "number"].includes(type)) {
-          items.push({ field: __spreadProps(__spreadValues({}, base), { fieldType: "text", value: cleanVal(input.value || "") }), docY, heightCss: r.height });
+          pushItem({ field: __spreadProps(__spreadValues({}, base), { fieldType: "text", value: cleanVal(input.value || "") }), docY, heightCss }, el);
         } else {
           const why = type === "password" ? "Password input value intentionally not exported (privacy)" : type === "file" ? "File picker cannot be reproduced inside PDF" : type === "button" || type === "submit" || type === "reset" ? "Button actions rely on page JS and are not PDF form values" : `input[type=${type}] is outside the supported AcroForm subset`;
           unsupported.push({ bbox, reason: `${why}; visual appearance retained` });
@@ -4173,7 +4251,7 @@ ${JSON.stringify(items)}`;
         reason: `Radio group ${cleanSingleLine(key, 60)} (${group.count} options) requires multi-widget shared /V and mutual-exclusion appearance sync; v0.4.0 implements text/checkbox/dropdown AcroForm subset and retains radio visual appearance with explicit UNSUPPORTED_INTERACTION`
       });
     }
-    return { items, unsupported };
+    return { items, unsupported, textFieldElements, itemElements, quotaOmittedControls };
   }
   var sharedColorContext;
   var modernColorCache = /* @__PURE__ */ new Map();
@@ -5442,11 +5520,25 @@ ${JSON.stringify(items)}`;
       return Number.isFinite(opacity) && opacity < 1 || Boolean(style.transform && style.transform !== "none" || style.filter && style.filter !== "none" || style.perspective && style.perspective !== "none") || style.isolation === "isolate" || Boolean(style.mixBlendMode && style.mixBlendMode !== "normal") || Boolean(style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain));
     };
     const anchorCache = /* @__PURE__ */ new WeakMap();
-    const anchorsFor = (node) => {
+    const anchorParentOf = (node) => {
+      if (node.parentElement) return node.parentElement;
+      let rootNode = null;
+      try {
+        rootNode = node.getRootNode();
+      } catch (e) {
+        rootNode = null;
+      }
+      if (rootNode && rootNode.nodeType === 11) {
+        const host = rootNode.host;
+        if (host && host !== node) return host;
+      }
+      return null;
+    };
+    const collectAnchors = (node, depth) => {
       const cached = anchorCache.get(node);
       if (cached) return cached;
-      const parent = node.parentElement;
-      const chain = parent ? anchorsFor(parent).slice() : [];
+      const parent = depth < 64 ? anchorParentOf(node) : null;
+      const chain = parent ? collectAnchors(parent, depth + 1).slice() : [];
       if (node.nodeType === 1) {
         const element = node;
         const style = view.getComputedStyle(element);
@@ -5463,6 +5555,7 @@ ${JSON.stringify(items)}`;
       anchorCache.set(node, chain);
       return chain;
     };
+    const anchorsFor = (node) => collectAnchors(node, 0);
     function effectiveOpacity(element) {
       let product = 1;
       let node = element;
@@ -6100,9 +6193,20 @@ ${JSON.stringify(items)}`;
         }, clipFieldsFor(rect, visible)), element);
       }
     };
-    const addControlText = (element, tag, style, rect, textVisible) => {
+    const controlStaticTextOwners = [];
+    const controlStaticTextIndex = /* @__PURE__ */ new Map();
+    const ctlOwnerIdx = (el) => {
+      let idx = controlStaticTextIndex.get(el);
+      if (idx === void 0) {
+        idx = controlStaticTextOwners.length;
+        controlStaticTextIndex.set(el, idx);
+        controlStaticTextOwners.push(el);
+      }
+      return idx;
+    };
+    const addControlText = (element, tag, style, rect, textVisible, clipBox) => {
       var _a2;
-      if (!textVisible || rect.width < 2 || rect.height < 2) return;
+      if (!textVisible || rect.width < 2 || rect.height < 2 || clipBox === null) return;
       let raw = "";
       let placeholder3 = false;
       if (tag === "INPUT") {
@@ -6129,10 +6233,14 @@ ${JSON.stringify(items)}`;
         const n = Number.parseFloat(value);
         return Number.isFinite(n) ? n : 0;
       };
-      const left = rect.left + px(style.borderLeftWidth) + px(style.paddingLeft);
-      const right = rect.right - px(style.borderRightWidth) - px(style.paddingRight);
-      const top = rect.top + px(style.borderTopWidth) + px(style.paddingTop);
-      const bottom = rect.bottom - px(style.borderBottomWidth) - px(style.paddingBottom);
+      const origLeft = rect.left + px(style.borderLeftWidth) + px(style.paddingLeft);
+      const origRight = rect.right - px(style.borderRightWidth) - px(style.paddingRight);
+      const origTop = rect.top + px(style.borderTopWidth) + px(style.paddingTop);
+      const origBottom = rect.bottom - px(style.borderBottomWidth) - px(style.paddingBottom);
+      const left = clipBox ? Math.max(origLeft, clipBox.left) : origLeft;
+      const right = clipBox ? Math.min(origRight, clipBox.right) : origRight;
+      const top = clipBox ? Math.max(origTop, clipBox.top) : origTop;
+      const bottom = clipBox ? Math.min(origBottom, clipBox.bottom) : origBottom;
       if (right - left < 2 || bottom - top < 2) return;
       let fontSize = Number.parseFloat(style.fontSize);
       if (!Number.isFinite(fontSize) || fontSize < 1 || fontSize > 512) return;
@@ -6177,11 +6285,17 @@ ${JSON.stringify(items)}`;
       const lineHeightCss = Number.parseFloat(style.lineHeight);
       const lineHeight = Number.isFinite(lineHeightCss) && lineHeightCss > 0 ? lineHeightCss : fontSize * 1.25;
       const contentWidth = right - left;
-      const contentHeight = bottom - top;
-      const startY = tag === "TEXTAREA" ? top : top + Math.max(0, (contentHeight - lineHeight) / 2);
+      const origContentHeight = origBottom - origTop;
+      const startY = tag === "TEXTAREA" ? origTop : origTop + Math.max(0, (origContentHeight - lineHeight) / 2);
       let align = style.textAlign || "left";
       if (align === "start") align = style.direction === "rtl" ? "right" : "left";
       for (let index = 0; index < lines.length && index < 20; index++) {
+        const lineTop = startY + index * lineHeight;
+        const lineBot = lineTop + lineHeight;
+        if (lineTop >= bottom) break;
+        const visLineTop = Math.max(lineTop, top);
+        const visLineBot = Math.min(lineBot, bottom);
+        if (visLineBot - visLineTop < 2) continue;
         const lineText = truncateUtf162(lines[index], MAX_STRUCTURED_TEXT_LINE_CHARS);
         if (!lineText.trim()) continue;
         const measured = estimateControlTextWidth(lineText, fontSize, style.fontFamily, bold, italic);
@@ -6191,20 +6305,19 @@ ${JSON.stringify(items)}`;
         if (align === "center") x = left + (contentWidth - width2) / 2 + indent;
         else if (align === "right" || align === "end") x = right - width2;
         if (x + width2 > right + 0.5) x = Math.max(left, right - width2);
-        const y = startY + index * lineHeight;
-        if (y >= bottom) break;
         record({
           type: "text",
           text: lineText,
           x: rounded2(x + view.scrollX),
-          y: rounded2(y + view.scrollY),
+          y: rounded2(visLineTop + view.scrollY),
           width: rounded2(Math.min(width2, right - x)),
-          height: rounded2(Math.min(lineHeight, bottom - y)),
+          height: rounded2(visLineBot - visLineTop),
           fontSize,
           bold,
           italic,
           color,
-          clipX: true
+          clipX: true,
+          __ctlIdx: ctlOwnerIdx(element)
         }, element);
       }
     };
@@ -6300,32 +6413,57 @@ ${JSON.stringify(items)}`;
     const verticalLossHosts = /* @__PURE__ */ new WeakSet();
     const transformLossHosts = /* @__PURE__ */ new WeakSet();
     const trackLossHosts = /* @__PURE__ */ new WeakSet();
-    const collectOpenShadowText = (shadowRoot, host) => {
+    let shadowTextNodeCapOmitted = 0;
+    let shadowIncompleteLayoutCount = 0;
+    let shadowCharTruncatedCount = 0;
+    const collectOpenShadowText = (shadowRoot, host, depth = 0) => {
+      if (depth > 32 || shadowTextCollected.has(shadowRoot)) return;
+      shadowTextCollected.add(shadowRoot);
       const innerWalker = document2.createTreeWalker(
         shadowRoot,
-        4
-        /* text */
+        1 | 4
+        /* element and text */
       );
-      let tNode = innerWalker.nextNode();
+      let current2 = innerWalker.nextNode();
       let localCount = 0;
-      while (tNode && localCount++ < 2e3) {
+      while (current2) {
         checkpoint2(options);
-        const tn = tNode;
-        const p = tn.parentElement;
-        tNode = innerWalker.nextNode();
-        if (!p || !(tn.textContent || "").trim()) continue;
+        const nextNode = innerWalker.nextNode();
+        if (current2.nodeType === view.Node.ELEMENT_NODE) {
+          const el = current2;
+          const nested = el.shadowRoot;
+          if (nested) collectOpenShadowText(nested, el, depth + 1);
+          current2 = nextNode;
+          continue;
+        }
+        const tn = current2;
+        current2 = nextNode;
+        if (localCount >= 2e3) {
+          if ((tn.textContent || "").trim()) shadowTextNodeCapOmitted++;
+          continue;
+        }
+        localCount++;
+        const p = tn.parentElement || host;
+        if (!(tn.textContent || "").trim()) continue;
         if (p.closest("script,style,noscript,svg,canvas") || !visibleTextParent(p, view, { ignoreAriaHidden })) continue;
         const st = view.getComputedStyle(p);
         const fs = Number.parseFloat(st.fontSize);
         if (!Number.isFinite(fs) || fs < 1 || fs > 512) continue;
-        const lsRaw = st.letterSpacing === "normal" ? 0 : Number.parseFloat(st.letterSpacing);
-        const ls = Number.isFinite(lsRaw) ? Math.max(-100, Math.min(100, lsRaw)) : 0;
+        const lsParsed = !st.letterSpacing || st.letterSpacing === "normal" ? 0 : Number.parseFloat(st.letterSpacing);
+        const lsValue = Number.isFinite(lsParsed) ? rounded2(Math.max(-100, Math.min(100, lsParsed))) : 0;
         const tt = (st.textTransform || "").trim();
-        const laid = textNodeLines(document2, tn, options);
+        const laid = textNodeLines(document2, tn, __spreadProps(__spreadValues({}, options), { contextElement: p }));
+        if (!laid.complete) shadowIncompleteLayoutCount++;
         for (const ln of laid.lines) {
           const lr = ln.rect;
           if (lr.width <= 0 || lr.height <= 0) continue;
-          const txt = truncateUtf162(applyCssTextTransform(ln.text, ["uppercase", "lowercase", "capitalize"].includes(tt) ? tt : ""), MAX_STRUCTURED_TEXT_LINE_CHARS);
+          if (Number.isFinite(lsParsed) && Math.abs(lsParsed) > 100 && !trackLossHosts.has(p)) {
+            trackLossHosts.add(p);
+            pushLoss({ code: "UNSUPPORTED_TEXT", count: 1, bbox: { x: rounded2(lr.left + view.scrollX), y: rounded2(lr.top + view.scrollY), width: Math.max(1, rounded2(lr.width)), height: Math.max(1, rounded2(lr.height)) }, mechanism: "M8", severity: "warn", category: "F6", reason: `letter-spacing ${lsParsed}px clamped to ${lsValue}px contract bound` });
+          }
+          const transformedFull = applyCssTextTransform(ln.text, ["uppercase", "lowercase", "capitalize"].includes(tt) ? tt : "");
+          const txt = truncateUtf162(transformedFull, MAX_STRUCTURED_TEXT_LINE_CHARS);
+          if (txt.length !== transformedFull.length || ln.text.length > MAX_STRUCTURED_TEXT_LINE_CHARS) shadowCharTruncatedCount++;
           if (!txt.trim()) continue;
           const out = __spreadValues(__spreadValues({
             type: "text",
@@ -6339,8 +6477,8 @@ ${JSON.stringify(items)}`;
             italic: /italic|oblique/.test(st.fontStyle),
             color: androidColor(st.color) || "#111111",
             clipX: ln.clipX === true
-          }, ls !== 0 ? { letterSpacing: ls } : {}), tt && ["uppercase", "lowercase", "capitalize"].includes(tt) ? { textTransform: tt } : {});
-          record(out, tn);
+          }, lsValue !== 0 ? { letterSpacing: lsValue } : {}), tt && ["uppercase", "lowercase", "capitalize"].includes(tt) ? { textTransform: tt } : {});
+          record(out, p);
         }
       }
     };
@@ -6521,10 +6659,7 @@ ${JSON.stringify(items)}`;
       const rect = element.getBoundingClientRect();
       const style = view.getComputedStyle(element);
       const shadow = element.shadowRoot;
-      if (shadow && !shadowTextCollected.has(shadow)) {
-        shadowTextCollected.add(shadow);
-        collectOpenShadowText(shadow, element);
-      }
+      if (shadow) collectOpenShadowText(shadow, element);
       if (!shadow && tag.includes("-") && element.childElementCount === 0 && !(element.textContent || "").trim() && rect.width >= 8 && rect.height >= 8 && elementVisibleBox(element)) {
         pushLoss({ code: "OPAQUE_REGION", count: 1, bbox: sourceBbox(element), mechanism: "M1", severity: "opaque", category: "F1", reason: "Custom element without open shadow or child DOM may be a closed-shadow host: internal text is not enumerable" });
       }
@@ -6597,7 +6732,7 @@ ${JSON.stringify(items)}`;
         }
       }
       if (textVisible && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) {
-        addControlText(element, tag, style, rect, textVisible);
+        addControlText(element, tag, style, rect, textVisible, visibleElementClipBox(document2, element));
       }
       current = walker.nextNode();
     }
@@ -6714,6 +6849,9 @@ ${JSON.stringify(items)}`;
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, fallbackTasks.length) }, worker));
+    if (budgetStopped) {
+      for (let i = cursor; i < fallbackTasks.length; i++) failedRefs.add(fallbackTasks[i].ref);
+    }
     const budgetSkippedTotal = budgetStopped ? budgetRejectedInFlight + Math.max(0, fallbackTasks.length - cursor) : 0;
     const compareAnchors = (a, b) => {
       const ta = a ? a.tier : 1;
@@ -6747,7 +6885,8 @@ ${JSON.stringify(items)}`;
       const smaller = Math.min(a.width * a.height, b.width * b.height);
       return smaller > 0 ? w * h / smaller : 0;
     };
-    const domOrdered = records.filter((item) => !(item.element.type === "image" && failedRefs.has(item.element.ref))).sort((a, b) => a.order - b.order);
+    const pendingImageRefs = new Set(images.map((im) => im.ref));
+    const domOrdered = records.filter((item) => !(item.element.type === "image" && (failedRefs.has(item.element.ref) || !(item.element.ref in resources) && !pendingImageRefs.has(item.element.ref)))).sort((a, b) => a.order - b.order);
     const paintOrdered = [];
     for (let i = domOrdered.length - 1; i >= 0; i--) {
       const item = domOrdered[i];
@@ -6854,6 +6993,10 @@ ${JSON.stringify(items)}`;
       pushLoss({ code: "PAGE_BUDGET_REACHED", count: rasterizeFailedFallbacks, bbox: null, mechanism: "M5", reason: `${rasterizeFailedFallbacks} local fallbacks could not be rasterized or exceeded per-image limits` });
     }
     if (laidOut.truncated || truncatedText) pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M5", reason: "Structured element/text/JSON budget limit reached during slice layout" });
+    for (const entry of shadowTextBudgetLedgerEntries(shadowTextNodeCapOmitted, shadowIncompleteLayoutCount, shadowCharTruncatedCount)) {
+      pushLoss({ code: entry.code, count: entry.count, bbox: null, mechanism: "M5", severity: "warn", reason: entry.reason });
+      warnings.push(entry.warning);
+    }
     if (plan.linesCut > 0) pushLoss({ code: "PROTECTED_SPAN_CUT", count: plan.linesCut, bbox: { x: 0, y: 0, width, height: Math.max(1, Math.round(finalHeight)) }, mechanism: "M6", severity: "warn", category: "F4", reason: `${plan.linesCut} protected line/card spans crossed slice boundaries (protected-span warning, distinct from placed text bbox crossings)` });
     for (const cut of plan.forcedCuts) {
       pushLoss({
@@ -6904,9 +7047,20 @@ ${JSON.stringify(items)}`;
     if (collectedLinks.truncated || linkLayout.truncated) {
       pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M12", reason: "Link/destination budget or cross-slice link layout limit reached" });
     }
-    const formData = collectLayoutFormFields(document2, options);
+    const formData = collectLayoutFormFields(document2, __spreadProps(__spreadValues({}, options), { ignoreAriaHidden }));
     for (const item of formData.unsupported) {
       pushLoss({ code: "UNSUPPORTED_INTERACTION", count: 1, bbox: item.bbox, mechanism: "M3", severity: "warn", category: "F5", reason: item.reason });
+    }
+    if (formData.quotaOmittedControls > 0) {
+      pushLoss({
+        code: "PAGE_BUDGET_REACHED",
+        count: formData.quotaOmittedControls,
+        bbox: null,
+        mechanism: "M5",
+        severity: "warn",
+        reason: `${formData.quotaOmittedControls} visible form controls omitted after reaching the 2,000-item form collection quota`
+      });
+      warnings.push(`\u53EF\u89C1\u8868\u5355\u63A7\u4EF6\u8D85\u51FA 2,000 \u9879\u6536\u96C6\u914D\u989D\uFF0C\u5DF2\u7701\u7565 ${formData.quotaOmittedControls} \u9879\uFF08PAGE_BUDGET_REACHED\uFF09`);
     }
     const docHeadings = [];
     for (const hEl of Array.from(document2.querySelectorAll("h1,h2,h3,h4,h5,h6")).slice(0, 2e3)) {
@@ -6926,23 +7080,59 @@ ${JSON.stringify(items)}`;
       pushLoss({ code: "TEXT_BBOX_CROSSING", count: textBboxCrossings, bbox: { x: 0, y: 0, width, height: Math.max(1, Math.round(finalHeight)) }, mechanism: "M6", severity: "warn", reason: `${textBboxCrossings} placed text elements cross their slice bbox bounds` });
     }
     let cappedHeadingForms = 0;
-    const pageBlocks = laidOut.pages.map((elements, index) => {
+    const pageJsonEncoder = new TextEncoder();
+    const pageJsonBytes = (v) => pageJsonEncoder.encode(JSON.stringify(v)).length;
+    const stripCtlTag = (el) => {
+      if (!("__ctlIdx" in el)) return el;
+      const copy = __spreadValues({}, el);
+      delete copy.__ctlIdx;
+      return copy;
+    };
+    const elementsJsonBytes = laidOut.pages.reduce((sum, els) => sum + pageJsonBytes(els.map(stripCtlTag)), 0);
+    let linksDestsBytes = 0;
+    for (let i = 0; i < laidOut.pages.length; i++) {
+      linksDestsBytes += pageJsonBytes(linkLayout.links[i] || []) + pageJsonBytes(linkLayout.destinations[i] || []) + 96;
+    }
+    const resourceJsonBytes = pageJsonBytes(resources);
+    const STRUCTURED_REQUEST_SAFE_BYTES = 46 * 1024 * 1024;
+    const remainingBridgeRoom = Math.max(
+      0,
+      STRUCTURED_REQUEST_SAFE_BYTES - resourceJsonBytes - elementsJsonBytes - linksDestsBytes - 2 * 1024 * 1024
+    );
+    let extrasBudgetLeft = Math.max(0, Math.min(MAX_STRUCTURED_JSON_BYTES - elementsJsonBytes, remainingBridgeRoom));
+    let budgetDroppedForms = 0;
+    let budgetDroppedHeadings = 0;
+    let outOfBoundsFormFields = 0;
+    const ownerSliceIndex = (docY) => ownerSliceIndexInSlices(plan.slices, docY);
+    const pageBlocks = laidOut.pages.map((rawElements, index) => {
       const slice = plan.slices[index];
       const sliceTop = slice.top, sliceH = slice.height;
-      const pageHeadings = [];
+      const candidateHeadings = [];
       for (const h of docHeadings) {
-        if (h.y < sliceTop - 0.5 || h.y >= sliceTop + sliceH) continue;
-        if (pageHeadings.length >= 200) {
+        if (ownerSliceIndex(h.y) !== index) continue;
+        if (candidateHeadings.length >= 200) {
           cappedHeadingForms++;
           continue;
         }
-        pageHeadings.push({ level: h.level, text: h.text, y: rounded2(Math.max(0, Math.min(sliceH, h.y - sliceTop))) });
+        candidateHeadings.push({ level: h.level, text: h.text, y: rounded2(Math.max(0, Math.min(sliceH, h.y - sliceTop))) });
       }
-      const pageForms = [];
+      const candidateForms = [];
+      const candidateFormEls = [];
       const namesInSlice = /* @__PURE__ */ new Set();
-      for (const item of formData.items) {
-        if (item.docY < sliceTop - 0.5 || item.docY >= sliceTop + sliceH) continue;
-        if (pageForms.length >= 200) {
+      for (let itemIdx = 0; itemIdx < formData.items.length; itemIdx++) {
+        const item = formData.items[itemIdx];
+        if (ownerSliceIndex(item.docY) !== index) continue;
+        const rawX = item.field.rect.x;
+        const rawW = item.field.rect.width;
+        const ix0 = Math.max(0, rawX);
+        const ix1 = Math.min(width, rawX + rawW);
+        const vTop = Math.max(sliceTop, item.docY);
+        const vBot = Math.min(sliceTop + sliceH, item.docY + item.heightCss);
+        if (ix1 <= ix0 || vBot <= vTop + 1e-6) {
+          outOfBoundsFormFields++;
+          continue;
+        }
+        if (candidateForms.length >= 200) {
           cappedHeadingForms++;
           continue;
         }
@@ -6950,17 +7140,48 @@ ${JSON.stringify(items)}`;
         let suffix = 2;
         while (namesInSlice.has(fname)) fname = `${item.field.name.slice(0, 110)}__${suffix++}`;
         namesInSlice.add(fname);
-        const localY = Math.max(0, Math.min(sliceH - 0.5, item.docY - sliceTop));
-        const localH = Math.max(0.5, Math.min(item.field.rect.height, sliceH - localY));
-        const fx = Math.max(0, Math.min(Math.max(0, width - 1), item.field.rect.x));
-        const fw = Math.max(0.5, Math.min(item.field.rect.width, width - fx));
-        pageForms.push(__spreadProps(__spreadValues({}, item.field), { name: fname, rect: { x: rounded2(fx), y: rounded2(localY), width: rounded2(fw), height: rounded2(localH) } }));
+        const localY = Math.max(0, Math.min(sliceH - 0.5, vTop - sliceTop));
+        const localH = Math.max(0.5, Math.min(vBot - vTop, sliceH - localY));
+        const fx = Math.max(0, Math.min(rounded2(ix0), Math.max(0, Math.round((width - 0.5) * 1e3) / 1e3)));
+        const fw = Math.min(Math.max(0.5, width - fx), Math.max(0.5, rounded2(ix1 - ix0)));
+        candidateForms.push(__spreadProps(__spreadValues({}, item.field), { name: fname, rect: { x: rounded2(fx), y: rounded2(localY), width: rounded2(fw), height: rounded2(localH) } }));
+        candidateFormEls.push(formData.itemElements[itemIdx] || null);
+      }
+      const pageHeadings = [];
+      for (const h of candidateHeadings) {
+        const entryBytes = pageJsonBytes(h) + 1;
+        if (extrasBudgetLeft < entryBytes) {
+          budgetDroppedHeadings++;
+          continue;
+        }
+        extrasBudgetLeft -= entryBytes;
+        pageHeadings.push(h);
+      }
+      const pageForms = [];
+      const emittedFieldEls = /* @__PURE__ */ new Set();
+      for (let ci = 0; ci < candidateForms.length; ci++) {
+        const entryBytes = pageJsonBytes(candidateForms[ci]) + 1;
+        if (extrasBudgetLeft < entryBytes) {
+          budgetDroppedForms++;
+          continue;
+        }
+        extrasBudgetLeft -= entryBytes;
+        pageForms.push(candidateForms[ci]);
+        const el = candidateFormEls[ci];
+        if (el) emittedFieldEls.add(el);
+      }
+      const cleanElements = [];
+      for (const rawEl of rawElements) {
+        const ctlIdx = rawEl.__ctlIdx;
+        const ownerEl = typeof ctlIdx === "number" ? controlStaticTextOwners[ctlIdx] : void 0;
+        if (ownerEl && emittedFieldEls.has(ownerEl)) continue;
+        cleanElements.push(stripCtlTag(rawEl));
       }
       return { blocks: [{
         type: "layout",
         sourceWidth: width,
         sourceHeight: slice.height,
-        elements,
+        elements: cleanElements,
         links: linkLayout.links[index],
         destinations: linkLayout.destinations[index],
         headings: pageHeadings,
@@ -6970,6 +7191,40 @@ ${JSON.stringify(items)}`;
     if (cappedHeadingForms > 0) {
       pushLoss({ code: "PAGE_BUDGET_REACHED", count: cappedHeadingForms, bbox: null, mechanism: "M5", severity: "warn", reason: `${cappedHeadingForms} headings/form fields exceeded the 200-per-page layout limit and were omitted` });
       warnings.push(`\u90E8\u5206\u6807\u9898/\u8868\u5355\u5B57\u6BB5\u8D85\u51FA\u5355\u9875 200 \u4E0A\u9650\u5DF2\u7701\u7565 ${cappedHeadingForms} \u9879\uFF08PAGE_BUDGET_REACHED\uFF09`);
+    }
+    if (budgetDroppedForms > 0) {
+      pushLoss({
+        code: "PAGE_BUDGET_REACHED",
+        count: budgetDroppedForms,
+        bbox: null,
+        mechanism: "M5",
+        severity: "warn",
+        reason: `${budgetDroppedForms} form fields omitted because headings/formFields JSON exceeded the structured request budget`
+      });
+    }
+    if (budgetDroppedHeadings > 0) {
+      pushLoss({
+        code: "PAGE_BUDGET_REACHED",
+        count: budgetDroppedHeadings,
+        bbox: null,
+        mechanism: "M5",
+        severity: "warn",
+        reason: `${budgetDroppedHeadings} headings omitted because headings/formFields JSON exceeded the structured request budget`
+      });
+    }
+    if (outOfBoundsFormFields > 0) {
+      pushLoss({
+        code: "PAGE_BUDGET_REACHED",
+        count: outOfBoundsFormFields,
+        bbox: null,
+        mechanism: "M5",
+        severity: "warn",
+        reason: `${outOfBoundsFormFields} form fields outside page horizontal bounds [0, ${rounded2(width)}) or vertical slice bounds omitted (empty horizontal or vertical intersection)`
+      });
+      warnings.push(`\u8D85\u51FA\u9875\u9762\u6C34\u5E73\u8FB9\u754C\u7684\u8868\u5355\u5B57\u6BB5\u5DF2\u7701\u7565 ${outOfBoundsFormFields} \u9879\uFF08PAGE_BUDGET_REACHED\uFF09`);
+    }
+    if (budgetDroppedForms > 0 || budgetDroppedHeadings > 0) {
+      warnings.push(`\u8868\u5355/\u6807\u9898 JSON \u8D85\u51FA\u7ED3\u6784\u5316\u8BF7\u6C42\u9884\u7B97\uFF0C\u5DF2\u6309\u786E\u5B9A\u987A\u5E8F\u88C1\u526A\u7701\u7565\uFF08\u8868\u5355\u5B57\u6BB5 ${budgetDroppedForms} \u9879\u3001\u6807\u9898 ${budgetDroppedHeadings} \u9879\uFF0CPAGE_BUDGET_REACHED\uFF0Cattestation \u975E PASS\uFF09`);
     }
     const finalLosses = finalizeLosses(losses);
     const coverageRatio = height > 0 ? Math.min(1, finalHeight / height) : 1;
@@ -6988,7 +7243,7 @@ ${JSON.stringify(items)}`;
     });
     const eligibleLinks = keptCapturedLinks.length + totalSkippedLinks;
     const linkCoverage = eligibleLinks > 0 ? keptCapturedLinks.length / eligibleLinks : null;
-    const emptyPages = laidOut.pages.filter((els) => els.length === 0).length;
+    const emptyPages = pageBlocks.reduce((n, pg) => n + (pg.blocks[0].type === "layout" && pg.blocks[0].elements.length === 0 ? 1 : 0), 0);
     const attStatus = finalLosses.length === 0 && textBboxCrossings === 0 ? "PASS" : "PARTIAL";
     return {
       contract: {
@@ -7223,14 +7478,44 @@ ${JSON.stringify(items)}`;
 
   // src/raster-capture.ts
   var MAX_RASTER_IMAGE_BYTES = 5 * 1024 * 1024;
-  var OWN_UI_SELECTOR2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style";
+  var BRIDGE_REQUEST_BYTES_LIMIT = 50 * 1024 * 1024;
+  var MAX_RASTER_TOTAL_RESOURCE_BASE64_CHARS = 44 * 1024 * 1024;
+  var MAX_RASTER_REQUEST_JSON_BYTES = 46 * 1024 * 1024;
+  var OWN_UI_SELECTOR2 = "#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style,#pdf-blitzkrieg-limitations";
+  var MAX_RASTER_LAYOUT_ELEMENTS_PER_PAGE = 4e3;
+  var MAX_RASTER_LAYOUT_ELEMENTS_TOTAL = 3e4;
+  var MAX_RASTER_LAYOUT_TEXT_CHARS = 6e5;
+  function applyRasterUnderlayBudget(candidates, hasRasterImage, laidOutElements = 0, laidOutTextChars = 0, futureRasterReserve = 0) {
+    const futureReserve = Math.max(0, Math.floor(futureRasterReserve));
+    const budgetAfterPrior = Math.max(0, MAX_RASTER_LAYOUT_ELEMENTS_TOTAL - laidOutElements);
+    const emitRaster = Boolean(hasRasterImage) && budgetAfterPrior - futureReserve >= 1;
+    const reserved = (emitRaster ? 1 : 0) + futureReserve;
+    const pageRoom = MAX_RASTER_LAYOUT_ELEMENTS_PER_PAGE - (hasRasterImage ? 1 : 0);
+    const totalRoom = Math.max(0, MAX_RASTER_LAYOUT_ELEMENTS_TOTAL - laidOutElements - reserved);
+    const pageLimit = Math.max(0, Math.min(pageRoom, totalRoom));
+    let textRoomLeft = Math.max(0, MAX_RASTER_LAYOUT_TEXT_CHARS - laidOutTextChars);
+    const kept = [];
+    let omitted = 0;
+    let textChars = 0;
+    for (const item of candidates) {
+      if (kept.length >= pageLimit || item.text.length > textRoomLeft) {
+        omitted++;
+        continue;
+      }
+      kept.push(item);
+      textChars += item.text.length;
+      textRoomLeft -= item.text.length;
+    }
+    return { kept, omitted, textChars, emitRaster };
+  }
   var MAX_DOCUMENT_FRAMES = 400;
   var MAX_DETAILS_EXPAND = 500;
   function base64DecodedByteLength(base642) {
+    var _a;
     let effective = 0;
     let padding = 0;
     for (let i = 0; i < base642.length; i++) {
-      const code = base642.charCodeAt(i);
+      const code = (_a = base642.codePointAt(i)) != null ? _a : 0;
       if (code === 32 || code === 9 || code === 10 || code === 13) continue;
       effective++;
       if (code === 61) padding++;
@@ -7244,13 +7529,24 @@ ${JSON.stringify(items)}`;
   function encodeSliceImageWithinBudget(fullCanvas, encodeCanvas, imageFormat, baseQuality) {
     const baseMime = imageFormat === "jpeg" ? "image/jpeg" : "image/png";
     const initialQuality = imageFormat === "jpeg" ? Math.min(1, Math.max(0.05, baseQuality || 0.85)) : null;
-    const extractBase64 = (dataUrl) => {
-      const comma = dataUrl.indexOf(",");
-      return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+    const extractValidBase64 = (dataUrl, mime) => {
+      if (typeof dataUrl !== "string") return null;
+      const m = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+      if (!m || m[1].toLowerCase() !== mime) return null;
+      const payload = dataUrl.slice(dataUrl.indexOf(",") + 1);
+      return base64DecodedByteLength(payload) > 0 ? payload : null;
     };
+    let anyValidEncode = false;
     const tryEncode = (canvas, mime, quality) => {
-      const dataUrl = quality !== null ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
-      const data = extractBase64(dataUrl);
+      let dataUrl;
+      try {
+        dataUrl = quality !== null ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+      } catch (e) {
+        return { data: "", bytes: Number.POSITIVE_INFINITY, mime, quality };
+      }
+      const data = extractValidBase64(dataUrl, mime);
+      if (data === null) return { data: "", bytes: Number.POSITIVE_INFINITY, mime, quality };
+      anyValidEncode = true;
       return { data, bytes: base64DecodedByteLength(data), mime, quality };
     };
     const first = tryEncode(fullCanvas, baseMime, initialQuality);
@@ -7299,7 +7595,10 @@ ${JSON.stringify(items)}`;
         return { resource: { mime: r.mime, data: r.data }, reencodedForBudget: true, pixelRatio: 0.08, quality: q, mime: r.mime };
       }
     }
-    return { resource: null, reencodedForBudget: true, pixelRatio: 0, quality: null, mime: baseMime };
+    if (!anyValidEncode) {
+      return { resource: null, failureReason: "encode-invalid", reencodedForBudget: false, pixelRatio: 0, quality: null, mime: baseMime };
+    }
+    return { resource: null, failureReason: "over-budget", reencodedForBudget: true, pixelRatio: 0, quality: null, mime: baseMime };
   }
   function planRasterSlices(imageHeightPx, maxSliceHeightPx, isBlankRow) {
     const slices = [];
@@ -7388,10 +7687,26 @@ ${JSON.stringify(items)}`;
     let node = walker.nextNode();
     while (node) {
       if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
-      if (++counter.n > 2e4) return;
+      counter.n++;
       const textNode = node;
-      const parent = textNode.parentElement;
-      if (parent && (textNode.textContent || "").trim() && visibleTextParent(parent, view) && !parent.closest("script,style,noscript,svg,canvas,iframe,object,embed,#pdf-blitzkrieg-generate,#pdf-blitzkrieg-style")) {
+      if (counter.n > 2e4) {
+        if ((textNode.textContent || "").trim()) counter.nodeBudgetOmitted = (counter.nodeBudgetOmitted || 0) + 1;
+        node = walker.nextNode();
+        continue;
+      }
+      let parent = textNode.parentElement;
+      if (!parent) {
+        let host = rootNode.nodeType === 11 ? rootNode.host || null : null;
+        if (!host) {
+          try {
+            const rn = typeof textNode.getRootNode === "function" ? textNode.getRootNode() : null;
+            if (rn && rn.nodeType === 11) host = rn.host || null;
+          } catch (e) {
+          }
+        }
+        parent = host;
+      }
+      if (parent && (textNode.textContent || "").trim() && visibleTextParent(parent, view) && !parent.closest(`script,style,noscript,svg,canvas,iframe,object,embed,${OWN_UI_SELECTOR2}`)) {
         const cs = view.getComputedStyle(parent);
         const fontSize = Number.parseFloat(cs.fontSize);
         if (!(fontSize >= 1 && fontSize <= 512)) {
@@ -7400,11 +7715,16 @@ ${JSON.stringify(items)}`;
         }
         const lsRaw = cs.letterSpacing === "normal" ? 0 : Number.parseFloat(cs.letterSpacing);
         const ls = Number.isFinite(lsRaw) ? Math.max(-100, Math.min(100, lsRaw)) : 0;
-        const laidOut = textNodeLines(docOwner, textNode, options);
+        const laidOut = textNodeLines(docOwner, textNode, __spreadProps(__spreadValues({}, options), { contextElement: parent }));
+        if (!laidOut.complete) counter.incompleteLayoutCount = (counter.incompleteLayoutCount || 0) + 1;
         for (const line of laidOut.lines) {
           const r = line.rect;
           const t = rasterLineTrimEnd(line.text);
           if (t === null) continue;
+          if (t.length > 2e3) {
+            counter.charTruncatedLines = (counter.charTruncatedLines || 0) + 1;
+            counter.charTruncatedChars = (counter.charTruncatedChars || 0) + (t.length - 2e3);
+          }
           texts.push(__spreadProps(__spreadValues({
             type: "text",
             text: t.slice(0, 2e3),
@@ -7438,17 +7758,28 @@ ${JSON.stringify(items)}`;
   function collectOverlayTexts(document2, options) {
     const view = document2.defaultView;
     const texts = [];
-    appendShadowOrNodeText(document2, document2.body, view, options, texts, { n: 0 }, 0);
-    return texts;
+    const counter = { n: 0, nodeBudgetOmitted: 0, incompleteLayoutCount: 0, charTruncatedLines: 0, charTruncatedChars: 0 };
+    appendShadowOrNodeText(document2, document2.body, view, options, texts, counter, 0);
+    return {
+      texts,
+      stats: {
+        nodeBudgetOmitted: counter.nodeBudgetOmitted,
+        incompleteLayoutCount: counter.incompleteLayoutCount,
+        charTruncatedLines: counter.charTruncatedLines,
+        charTruncatedChars: counter.charTruncatedChars
+      }
+    };
   }
   async function captureVisualCompleteDocument(document2, options = {}) {
-    var _a, _b, _c, _d, _e, _f, _g;
+    var _a, _b, _c, _d, _e, _f, _g, _h;
     const provider = options.trustedRasterProvider || getGlobalProvider();
     if (!provider || typeof provider.captureViewport !== "function") {
       throw new Error("TRUSTED_SURFACE_UNAVAILABLE");
     }
     const view = document2.defaultView;
     if (!view || !document2.body) throw new Error("EMPTY_PAGE");
+    const origScrollX = Number.isFinite(view.scrollX) ? view.scrollX : 0;
+    const origScrollY = Number.isFinite(view.scrollY) ? view.scrollY : 0;
     const strategy = options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document";
     const interactionState = options.interactionState === "expand-all" ? "expand-all" : "visible";
     const hCap = Number.isFinite(options.hCap) && options.hCap >= 64 ? Math.floor(options.hCap) : DEFAULT_H_CAP;
@@ -7468,25 +7799,95 @@ ${JSON.stringify(items)}`;
     const uiHideStyle = document2.createElement("style");
     uiHideStyle.setAttribute("data-pdf-blitzkrieg-hide-ui", "1");
     uiHideStyle.textContent = `${OWN_UI_SELECTOR2}{display:none!important}`;
-    (document2.head || document2.documentElement).appendChild(uiHideStyle);
-    const uiRestores = [];
-    for (const el of Array.from(document2.querySelectorAll(OWN_UI_SELECTOR2))) {
-      const htmlEl = el;
-      if (!htmlEl.style) continue;
-      const oldDisplay = htmlEl.style.getPropertyValue("display");
-      const oldPriority = htmlEl.style.getPropertyPriority("display");
-      htmlEl.style.setProperty("display", "none", "important");
-      uiRestores.push(() => {
-        if (oldDisplay) htmlEl.style.setProperty("display", oldDisplay, oldPriority);
-        else htmlEl.style.removeProperty("display");
-      });
-    }
+    const maskCandidates = [];
+    const withOwnUiHidden = async (run) => {
+      const saved = [];
+      const savedGlyphFill = [];
+      (document2.head || document2.documentElement).appendChild(uiHideStyle);
+      for (const el of Array.from(document2.querySelectorAll(OWN_UI_SELECTOR2))) {
+        const htmlEl = el;
+        if (!htmlEl.style) continue;
+        saved.push({ el: htmlEl, display: htmlEl.style.getPropertyValue("display"), priority: htmlEl.style.getPropertyPriority("display") });
+        htmlEl.style.setProperty("display", "none", "important");
+      }
+      for (const m of maskCandidates) {
+        const htmlEl = m.el;
+        if (!htmlEl.style) continue;
+        savedGlyphFill.push({
+          el: htmlEl,
+          fill: htmlEl.style.getPropertyValue("-webkit-text-fill-color"),
+          fillPri: htmlEl.style.getPropertyPriority("-webkit-text-fill-color"),
+          caret: htmlEl.style.getPropertyValue("caret-color"),
+          caretPri: htmlEl.style.getPropertyPriority("caret-color")
+        });
+        htmlEl.style.setProperty("-webkit-text-fill-color", "transparent", "important");
+        htmlEl.style.setProperty("caret-color", "transparent", "important");
+      }
+      try {
+        return await run();
+      } finally {
+        for (const s of savedGlyphFill) {
+          if (s.fill) s.el.style.setProperty("-webkit-text-fill-color", s.fill, s.fillPri);
+          else s.el.style.removeProperty("-webkit-text-fill-color");
+          if (s.caret) s.el.style.setProperty("caret-color", s.caret, s.caretPri);
+          else s.el.style.removeProperty("caret-color");
+        }
+        for (const s of saved) {
+          if (s.display) s.el.style.setProperty("display", s.display, s.priority);
+          else s.el.style.removeProperty("display");
+        }
+        if (uiHideStyle.parentNode) uiHideStyle.parentNode.removeChild(uiHideStyle);
+      }
+    };
+    const frameTimeoutMs = Number.isFinite(options.captureFrameTimeoutMs) && options.captureFrameTimeoutMs > 0 ? Math.max(10, Math.floor(options.captureFrameTimeoutMs)) : 6e4;
+    const captureFrameWithDeadline = (run) => new Promise((resolve, reject) => {
+      var _a2;
+      if ((_a2 = options.shouldCancel) == null ? void 0 : _a2.call(options)) {
+        reject(new Error("CANCELLED"));
+        return;
+      }
+      const startedAt = Date.now();
+      const timer = setInterval(() => {
+        var _a3;
+        if ((_a3 = options.shouldCancel) == null ? void 0 : _a3.call(options)) {
+          clearInterval(timer);
+          reject(new Error("CANCELLED"));
+        } else if (Date.now() - startedAt >= frameTimeoutMs) {
+          clearInterval(timer);
+          reject(new Error("TRUSTED_FRAME_TIMEOUT"));
+        }
+      }, 20);
+      Promise.resolve().then(run).then(
+        (value) => {
+          clearInterval(timer);
+          resolve(value);
+        },
+        (err) => {
+          clearInterval(timer);
+          reject(err);
+        }
+      );
+    });
+    const isFixedAnchor = (anchor) => {
+      let cur = anchor;
+      for (let depth = 0; cur && depth < 64; depth++) {
+        try {
+          if (view.getComputedStyle(cur).position === "fixed") return true;
+        } catch (e) {
+        }
+        if (cur === document2.documentElement) break;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
     const fixedRestores = [];
     const stickyRestores = [];
     const detailsRestores = [];
     try {
       if (strategy === "document") {
-        for (const el of Array.from(document2.querySelectorAll("*")).slice(0, 3e3)) {
+        let scanned = 0;
+        for (const el of document2.querySelectorAll("*")) {
+          if ((scanned++ & 63) === 0 && ((_a = options.shouldCancel) == null ? void 0 : _a.call(options))) throw new Error("CANCELLED");
           const htmlEl = el;
           if (typeof htmlEl.matches === "function" && (htmlEl.matches(OWN_UI_SELECTOR2) || htmlEl.closest && htmlEl.closest(OWN_UI_SELECTOR2))) continue;
           let cs;
@@ -7497,36 +7898,110 @@ ${JSON.stringify(items)}`;
           }
           if (!htmlEl.style) continue;
           if (cs.position === "fixed") {
-            const r = htmlEl.getBoundingClientRect();
-            const oldPosition = htmlEl.style.getPropertyValue("position");
-            const oldTop = htmlEl.style.getPropertyValue("top");
-            const oldLeft = htmlEl.style.getPropertyValue("left");
-            const posPri = htmlEl.style.getPropertyPriority("position");
-            const topPri = htmlEl.style.getPropertyPriority("top");
-            const leftPri = htmlEl.style.getPropertyPriority("left");
-            htmlEl.style.setProperty("position", "absolute", "important");
-            htmlEl.style.setProperty("top", `${r.top + view.scrollY}px`, "important");
-            htmlEl.style.setProperty("left", `${r.left + view.scrollX}px`, "important");
-            fixedRestores.push(() => {
-              if (oldPosition) htmlEl.style.setProperty("position", oldPosition, posPri);
-              else htmlEl.style.removeProperty("position");
-              if (oldTop) htmlEl.style.setProperty("top", oldTop, topPri);
-              else htmlEl.style.removeProperty("top");
-              if (oldLeft) htmlEl.style.setProperty("left", oldLeft, leftPri);
-              else htmlEl.style.removeProperty("left");
-            });
+            const origRect = htmlEl.getBoundingClientRect();
+            const nonNone = (v) => Boolean(v && v !== "none" && v !== "");
+            const isTransformCb = (st) => nonNone(st.transform) || nonNone(st.filter) || nonNone(st.perspective) || /transform|filter|perspective/.test(st.willChange || "") || Boolean(st.contain && /\b(layout|paint|strict|content)\b/.test(st.contain));
+            let cbEl = null;
+            let anc = htmlEl.parentElement;
+            while (anc && anc !== document2.documentElement) {
+              let acs;
+              try {
+                acs = view.getComputedStyle(anc);
+              } catch (e) {
+                break;
+              }
+              if (acs.position && acs.position !== "static" || isTransformCb(acs)) {
+                cbEl = anc;
+                break;
+              }
+              anc = anc.parentElement;
+            }
+            const boxSizing = cs.boxSizing || "content-box";
+            const padL = Number.parseFloat(cs.paddingLeft) || 0;
+            const padR = Number.parseFloat(cs.paddingRight) || 0;
+            const padT = Number.parseFloat(cs.paddingTop) || 0;
+            const padB = Number.parseFloat(cs.paddingBottom) || 0;
+            const bordL = Number.parseFloat(cs.borderLeftWidth) || 0;
+            const bordR = Number.parseFloat(cs.borderRightWidth) || 0;
+            const bordT = Number.parseFloat(cs.borderTopWidth) || 0;
+            const bordB = Number.parseFloat(cs.borderBottomWidth) || 0;
+            const props = ["position", "top", "left", "right", "bottom", "width", "height", "transform"];
+            const savedProps = props.map((p) => ({ p, v: htmlEl.style.getPropertyValue(p), pri: htmlEl.style.getPropertyPriority(p) }));
+            const restoreFixed = () => {
+              for (const s of savedProps) {
+                if (s.v) htmlEl.style.setProperty(s.p, s.v, s.pri);
+                else htmlEl.style.removeProperty(s.p);
+              }
+            };
+            fixedRestores.push(restoreFixed);
+            const px = (n) => `${Math.round(n * 1e3) / 1e3}px`;
+            try {
+              const origTransform = savedProps[savedProps.length - 1];
+              htmlEl.style.setProperty("transform", "none", "important");
+              const bw = htmlEl.offsetWidth > 0 ? htmlEl.offsetWidth : htmlEl.getBoundingClientRect().width;
+              const bh = htmlEl.offsetHeight > 0 ? htmlEl.offsetHeight : htmlEl.getBoundingClientRect().height;
+              if (origTransform.v) htmlEl.style.setProperty("transform", origTransform.v, origTransform.pri);
+              else htmlEl.style.removeProperty("transform");
+              const cssW = boxSizing === "border-box" ? bw : bw - (padL + padR + bordL + bordR);
+              const cssH = boxSizing === "border-box" ? bh : bh - (padT + padB + bordT + bordB);
+              htmlEl.style.setProperty("position", "absolute", "important");
+              htmlEl.style.setProperty("right", "auto", "important");
+              htmlEl.style.setProperty("bottom", "auto", "important");
+              htmlEl.style.setProperty("width", px(Math.max(0.5, cssW)), "important");
+              htmlEl.style.setProperty("height", px(Math.max(0.5, cssH)), "important");
+              htmlEl.style.setProperty("left", "0px", "important");
+              htmlEl.style.setProperty("top", "0px", "important");
+              const r0 = htmlEl.getBoundingClientRect();
+              htmlEl.style.setProperty("left", "100px", "important");
+              const rx = htmlEl.getBoundingClientRect();
+              htmlEl.style.setProperty("left", "0px", "important");
+              htmlEl.style.setProperty("top", "100px", "important");
+              const ry = htmlEl.getBoundingClientRect();
+              const jxX = (rx.left - r0.left) / 100, jxY = (rx.top - r0.top) / 100;
+              const jyX = (ry.left - r0.left) / 100, jyY = (ry.top - r0.top) / 100;
+              const det = jxX * jyY - jyX * jxY;
+              let absLeft, absTop;
+              if (Number.isFinite(det) && Math.abs(det) > 1e-6 && [origRect.left, origRect.top, r0.left, r0.top].every(Number.isFinite)) {
+                const dx = origRect.left - r0.left;
+                const dy = origRect.top - r0.top;
+                absLeft = (dx * jyY - dy * jyX) / det;
+                absTop = (jxX * dy - jxY * dx) / det;
+              } else {
+                const docLeft = origRect.left + view.scrollX;
+                const docTop = origRect.top + view.scrollY;
+                absLeft = docLeft;
+                absTop = docTop;
+                if (cbEl) {
+                  const cbRect = cbEl.getBoundingClientRect();
+                  const cbStyle = view.getComputedStyle(cbEl);
+                  const borderL = Number.parseFloat(cbStyle.borderLeftWidth) || 0;
+                  const borderT = Number.parseFloat(cbStyle.borderTopWidth) || 0;
+                  absLeft = docLeft - (cbRect.left + view.scrollX + borderL);
+                  absTop = docTop - (cbRect.top + view.scrollY + borderT);
+                }
+              }
+              htmlEl.style.setProperty("left", px(absLeft), "important");
+              htmlEl.style.setProperty("top", px(absTop), "important");
+              if (origTransform.v) htmlEl.style.setProperty("transform", origTransform.v, origTransform.pri);
+              else htmlEl.style.removeProperty("transform");
+            } catch (e) {
+              restoreFixed();
+              fixedRestores.pop();
+            }
           } else if (cs.position === "sticky") {
-            const oldPosition = htmlEl.style.getPropertyValue("position");
-            const oldTop = htmlEl.style.getPropertyValue("top");
-            const posPri = htmlEl.style.getPropertyPriority("position");
-            const topPri = htmlEl.style.getPropertyPriority("top");
+            const stickyProps = ["position", "top", "right", "bottom", "left", "z-index"];
+            const savedSticky = stickyProps.map((p) => ({ p, v: htmlEl.style.getPropertyValue(p), pri: htmlEl.style.getPropertyPriority(p) }));
             htmlEl.style.setProperty("position", "relative", "important");
             htmlEl.style.setProperty("top", "auto", "important");
+            htmlEl.style.setProperty("right", "auto", "important");
+            htmlEl.style.setProperty("bottom", "auto", "important");
+            htmlEl.style.setProperty("left", "auto", "important");
+            if (!cs.zIndex || cs.zIndex === "auto") htmlEl.style.setProperty("z-index", "0", "important");
             stickyRestores.push(() => {
-              if (oldPosition) htmlEl.style.setProperty("position", oldPosition, posPri);
-              else htmlEl.style.removeProperty("position");
-              if (oldTop) htmlEl.style.setProperty("top", oldTop, topPri);
-              else htmlEl.style.removeProperty("top");
+              for (const s of savedSticky) {
+                if (s.v) htmlEl.style.setProperty(s.p, s.v, s.pri);
+                else htmlEl.style.removeProperty(s.p);
+              }
             });
           }
         }
@@ -7547,7 +8022,7 @@ ${JSON.stringify(items)}`;
         let lastDocHeight = Math.max(document2.documentElement.scrollHeight, document2.body.scrollHeight);
         let stableBottomHits = 0;
         for (let s = 1; s <= maxSteps; s++) {
-          if ((_a = options.shouldCancel) == null ? void 0 : _a.call(options)) throw new Error("CANCELLED");
+          if ((_b = options.shouldCancel) == null ? void 0 : _b.call(options)) throw new Error("CANCELLED");
           const goalY = Math.min(hCap, s * step);
           view.scrollTo(0, goalY);
           await wait(20);
@@ -7574,7 +8049,51 @@ ${JSON.stringify(items)}`;
       const contentHeightPt = options.contentHeightPt && options.contentHeightPt > 0 ? options.contentHeightPt : 499 * (options.contentRatio || 746 / 499);
       const contentWidthPt = options.contentWidth && options.contentWidth > 0 ? options.contentWidth : 499;
       const idealSliceCssHeight = cssWidth * (contentHeightPt / Math.max(1, contentWidthPt));
+      const overlayForms = collectLayoutFormFields(document2, options);
+      for (const item of overlayForms.unsupported) {
+        loss({ code: "UNSUPPORTED_INTERACTION", count: 1, bbox: item.bbox, mechanism: "M3", severity: "warn", reason: item.reason, category: "F5" });
+      }
+      if (overlayForms.quotaOmittedControls > 0) {
+        loss({
+          code: "PAGE_BUDGET_REACHED",
+          count: overlayForms.quotaOmittedControls,
+          bbox: null,
+          mechanism: "M5",
+          severity: "warn",
+          reason: `${overlayForms.quotaOmittedControls} visible form controls omitted after reaching the 2,000-item form collection quota`
+        });
+        warnings.push(`\u6805\u683C\u53E0\u52A0\u8868\u5355\u63A7\u4EF6\u8D85\u51FA 2,000 \u9879\u6536\u96C6\u914D\u989D\uFF0C\u5DF2\u7701\u7565 ${overlayForms.quotaOmittedControls} \u9879\uFF08PAGE_BUDGET_REACHED\uFF09`);
+      }
+      for (let fi = 0; fi < overlayForms.items.length; fi++) {
+        const item = overlayForms.items[fi];
+        const el = overlayForms.itemElements[fi];
+        if (!el || item.field.fieldType !== "text") continue;
+        const value = String(item.field.value || "");
+        if (!value.trim()) continue;
+        const docX = item.field.rect.x;
+        const docW = item.field.rect.width;
+        const docY = item.docY;
+        const docH = item.heightCss;
+        if (docY + docH <= 0 || docY >= capturedCssHeight) continue;
+        if (Math.min(cssWidth, docX + docW) - Math.max(0, docX) < 0.5) continue;
+        const cs = view.getComputedStyle(el);
+        const fsParsed = Number.parseFloat(cs.fontSize);
+        maskCandidates.push({
+          el,
+          value: value.slice(0, 2e3),
+          docX,
+          docY,
+          vpTop: docY - view.scrollY,
+          w: docW,
+          h: docH,
+          color: cs.color || "#000000",
+          fontSize: Number.isFinite(fsParsed) && fsParsed > 0 ? fsParsed : 12,
+          fontWeight: cs.fontWeight || "400",
+          isFixed: Boolean(cs.position === "fixed")
+        });
+      }
       const frames = [];
+      const fixedLinksByFrame = [];
       const decoded = [];
       const decodeFn = options.decodeFrame || ((dataUrl) => decodeImage(view, dataUrl));
       let actualCoveredCss = 0;
@@ -7588,11 +8107,11 @@ ${JSON.stringify(items)}`;
             documentFrameCapHit = true;
             break;
           }
-          if ((_b = options.shouldCancel) == null ? void 0 : _b.call(options)) throw new Error("CANCELLED");
+          if ((_c = options.shouldCancel) == null ? void 0 : _c.call(options)) throw new Error("CANCELLED");
           const targetScroll = Math.max(0, Math.min(y, capturedCssHeight - vpCssH));
           view.scrollTo(0, targetScroll);
           await wait(30);
-          const frame = await provider.captureViewport({ scrollX: 0, scrollY: targetScroll, width: cssWidth, height: Math.ceil(vpCssH) });
+          const frame = await withOwnUiHidden(() => captureFrameWithDeadline(() => provider.captureViewport({ scrollX: 0, scrollY: targetScroll, width: cssWidth, height: Math.ceil(vpCssH) })));
           if (!frame || !frame.dataUrl || frame.width < 1 || frame.height < 1) throw new Error("TRUSTED_FRAME_INVALID");
           const actualSy = Number.isFinite(frame.scrollY) ? frame.scrollY : targetScroll;
           const vpH = frame.viewportHeight || frame.height / (frame.width / (frame.viewportWidth || cssWidth));
@@ -7616,21 +8135,25 @@ ${JSON.stringify(items)}`;
         if (documentFrameStalled) throw new Error("TRUSTED_FRAME_STALLED");
       } else {
         const vpH = vpCssH;
+        let vpSeqCoveredEnd = 0;
         for (let y = 0; y < capturedCssHeight - 0.5; y += vpH) {
           if (frames.length >= pCap) {
             vpSeqStoppedByPCap = true;
             break;
           }
-          if ((_c = options.shouldCancel) == null ? void 0 : _c.call(options)) throw new Error("CANCELLED");
+          if ((_d = options.shouldCancel) == null ? void 0 : _d.call(options)) throw new Error("CANCELLED");
           view.scrollTo(0, y);
           await wait(30);
-          const frame = await provider.captureViewport({ scrollX: 0, scrollY: y, width: cssWidth, height: Math.ceil(vpH) });
+          const frame = await withOwnUiHidden(() => captureFrameWithDeadline(() => provider.captureViewport({ scrollX: 0, scrollY: y, width: cssWidth, height: Math.ceil(vpH) })));
           if (!frame || !frame.dataUrl || frame.width < 1 || frame.height < 1) throw new Error("TRUSTED_FRAME_INVALID");
           const actualSy = Number.isFinite(frame.scrollY) ? frame.scrollY : y;
           const origVpH = frame.viewportHeight || frame.height / (frame.width / (frame.viewportWidth || cssWidth)) || vpH;
           const effHeight = Math.min(origVpH, capturedCssHeight - actualSy);
           if (effHeight <= 0) break;
+          if (actualSy > vpSeqCoveredEnd + 0.5) throw new Error("TRUSTED_FRAME_STALLED");
+          vpSeqCoveredEnd = Math.max(vpSeqCoveredEnd, actualSy + effHeight);
           frames.push(__spreadProps(__spreadValues({}, frame), { scrollY: actualSy, viewportHeight: origVpH, __coveredCss: effHeight }));
+          fixedLinksByFrame.push(collectStructuredLinks(document2, view, cssWidth, Math.max(view.scrollY, actualSy) + vpH, __spreadProps(__spreadValues({}, options), { linkFilter: isFixedAnchor })));
           decoded.push(await decodeFn(frame.dataUrl));
         }
         view.scrollTo(0, 0);
@@ -7726,7 +8249,7 @@ ${JSON.stringify(items)}`;
           reason: `document envelope converted ${fixedRestores.length} fixed elements to in-flow absolute positions (retained once) and ${stickyRestores.length} sticky elements to in-flow relative positions (top:auto, not repeated per viewport)`
         });
       }
-      let wideGamutDetected = Boolean(((_d = options.riskRecord) == null ? void 0 : _d.riskFeatures) && options.riskRecord.riskFeatures.includes("wide-gamut-color"));
+      let wideGamutDetected = Boolean(((_e = options.riskRecord) == null ? void 0 : _e.riskFeatures) && options.riskRecord.riskFeatures.includes("wide-gamut-color"));
       if (!wideGamutDetected) {
         try {
           wideGamutDetected = detectCaptureRisks(document2).wideGamutDetected;
@@ -7737,14 +8260,102 @@ ${JSON.stringify(items)}`;
       if (wideGamutDetected) {
         loss({ code: "WIDE_GAMUT_L2", count: 1, bbox: null, mechanism: "M9", severity: "warn", category: "F5", reason: "Page uses display-p3/rec2020 wide-gamut colours; captured under default sRGB reference with gamut mapping/clipping (L2). Wide-gamut ICC capture remains gated on device+viewer verification." });
       }
-      const overlayTexts = collectOverlayTexts(document2, options);
-      const overlayForms = collectLayoutFormFields(document2, options);
-      for (const item of overlayForms.unsupported) {
-        loss({ code: "UNSUPPORTED_INTERACTION", count: 1, bbox: item.bbox, mechanism: "M3", severity: "warn", reason: item.reason, category: "F5" });
+      const overlayTextCollection = collectOverlayTexts(document2, options);
+      const overlayTexts = overlayTextCollection.texts;
+      const underlaySourceStats = overlayTextCollection.stats;
+      const underlaySourceOmissions = underlaySourceStats.nodeBudgetOmitted + underlaySourceStats.incompleteLayoutCount + underlaySourceStats.charTruncatedLines;
+      const linkSourceHeight = Math.max(docHeight, finalDocHeight, effectiveHeightCss);
+      const allLinkPass = collectStructuredLinks(document2, view, cssWidth, linkSourceHeight, options);
+      const docDests = allLinkPass.destinations.filter((d) => d.y <= effectiveHeightCss);
+      const docDestIdByY = /* @__PURE__ */ new Map();
+      for (const d of allLinkPass.destinations) {
+        if (!docDestIdByY.has(d.y)) docDestIdByY.set(d.y, d.id);
       }
-      const collectedLinks = collectStructuredLinks(document2, view, cssWidth, effectiveHeightCss, options);
+      const docDestIds = new Set(docDests.map((d) => d.id));
+      const outOfRangeBoxes = [];
+      const remapLinksToDocDests = (rawLinks, destsById) => {
+        const kept = [];
+        for (const l of rawLinks) {
+          if (l.action.type !== "goto") {
+            kept.push(l);
+            continue;
+          }
+          const targetY = destsById.get(l.action.destination);
+          const docId = targetY !== void 0 ? docDestIdByY.get(targetY) : void 0;
+          if (docId && targetY !== void 0 && targetY <= effectiveHeightCss && docDestIds.has(docId)) {
+            kept.push(__spreadProps(__spreadValues({}, l), { action: { type: "goto", destination: docId } }));
+          } else {
+            const frag = l.fragments[0];
+            outOfRangeBoxes.push(frag && frag.width > 0 && frag.height > 0 ? { x: Math.max(0, frag.x), y: Math.max(0, frag.y), width: frag.width, height: frag.height } : { x: 0, y: 0, width: Math.max(1, cssWidth), height: 1 });
+          }
+        }
+        return kept;
+      };
+      const linkCollectOptions = strategy === "viewport-sequence" ? __spreadProps(__spreadValues({}, options), { linkFilter: (a) => !isFixedAnchor(a) }) : options;
+      const flowCollected = collectStructuredLinks(document2, view, cssWidth, linkSourceHeight, linkCollectOptions);
+      const flowDestY = new Map(flowCollected.destinations.map((d) => [d.id, d.y]));
+      const flowKeptLinks = remapLinksToDocDests(flowCollected.links, flowDestY);
       const pseudoSlices = slicesPlan.map((s) => ({ top: s.top, height: s.height }));
-      const linkLayout = layoutStructuredLinks(collectedLinks.links, collectedLinks.destinations, pseudoSlices, cssWidth, options);
+      const linkLayout = layoutStructuredLinks(flowKeptLinks, docDests, pseudoSlices, cssWidth, options);
+      let fixedLinkCapSkipped = 0;
+      const fixedCapBoxes = [];
+      if (strategy === "viewport-sequence") {
+        const RASTER_MAX_LINKS_PER_PAGE = 1e3;
+        const RASTER_MAX_LINKS_TOTAL = 1e4;
+        const RASTER_MAX_FRAGMENTS_TOTAL = 3e4;
+        const allMappedFixed = [];
+        for (let fi = 0; fi < fixedLinksByFrame.length; fi++) {
+          const fc = fixedLinksByFrame[fi];
+          if (!fc.links.length) continue;
+          const fcDestY = new Map(fc.destinations.map((d) => [d.id, d.y]));
+          for (const l of remapLinksToDocDests(fc.links, fcDestY)) allMappedFixed.push(l);
+        }
+        const fixedGlobal = layoutStructuredLinks(allMappedFixed, docDests, pseudoSlices, cssWidth, options);
+        let totalLinks = linkLayout.links.reduce((sum, arr) => sum + arr.length, 0);
+        let totalFragments = linkLayout.links.reduce((sum, arr) => sum + arr.reduce((s, l) => s + l.fragments.length, 0), 0);
+        for (let i = 0; i < slicesPlan.length; i++) {
+          const existingKeys = new Set((linkLayout.links[i] || []).map((l) => `${JSON.stringify(l.action)}
+${JSON.stringify(l.fragments)}`));
+          for (const l of fixedGlobal.links[i] || []) {
+            const key = `${JSON.stringify(l.action)}
+${JSON.stringify(l.fragments)}`;
+            if (existingKeys.has(key)) continue;
+            const fragCount = l.fragments.length;
+            if ((linkLayout.links[i] || []).length >= RASTER_MAX_LINKS_PER_PAGE || totalLinks >= RASTER_MAX_LINKS_TOTAL || totalFragments + fragCount > RASTER_MAX_FRAGMENTS_TOTAL || fragCount < 1) {
+              fixedLinkCapSkipped++;
+              const f0 = l.fragments[0];
+              if (fixedCapBoxes.length < 20 && f0) fixedCapBoxes.push({ x: Math.max(0, f0.x), y: Math.max(0, f0.y), width: Math.max(1, f0.width), height: Math.max(1, f0.height) });
+              continue;
+            }
+            existingKeys.add(key);
+            linkLayout.links[i].push(l);
+            totalLinks++;
+            totalFragments += fragCount;
+          }
+        }
+      }
+      if (outOfRangeBoxes.length > 0) {
+        loss({
+          code: "LINK_SKIPPED",
+          count: outOfRangeBoxes.length,
+          bbox: outOfRangeBoxes[0],
+          mechanism: "M12",
+          severity: "warn",
+          reason: `${outOfRangeBoxes.length} goto link(s) omitted because their target is outside final captured height ${Math.round(effectiveHeightCss)}px (no boundary-clamped substitute destination created)`
+        });
+        warnings.push(`${outOfRangeBoxes.length} \u4E2A\u5185\u90E8\u94FE\u63A5\u56E0\u76EE\u6807\u8D85\u51FA\u6700\u7EC8\u6355\u83B7\u8303\u56F4\u5DF2\u7701\u7565\uFF08LINK_SKIPPED\uFF09`);
+      }
+      if (fixedLinkCapSkipped > 0) {
+        loss({
+          code: "LINK_SKIPPED",
+          count: fixedLinkCapSkipped,
+          bbox: fixedCapBoxes[0] || { x: 0, y: 0, width: Math.max(1, cssWidth), height: 1 },
+          mechanism: "M12",
+          severity: "warn",
+          reason: `${fixedLinkCapSkipped} fixed-layer link(s) omitted when merging per-page fixed links exceeded Android Contract limits (1,000/page, 10,000 total links, 30,000 fragments) or had no fragment`
+        });
+        warnings.push(`\u56FA\u5B9A\u5C42\u94FE\u63A5\u5408\u5E76\u8D85\u51FA\u94FE\u63A5/\u7247\u6BB5\u4E0A\u9650\uFF0C\u5DF2\u7701\u7565 ${fixedLinkCapSkipped} \u6761\u5E76\u8BB0 LINK_SKIPPED\uFF08\u5951\u7EA6\u4ECD\u4FDD\u6301\u95ED\u5408\uFF09`);
+      }
       const headings = [];
       for (const hEl of Array.from(document2.querySelectorAll("h1,h2,h3,h4,h5,h6")).slice(0, 2e3)) {
         if (!visibleTextParent(hEl, view)) continue;
@@ -7757,12 +8368,28 @@ ${JSON.stringify(items)}`;
       const pages = [];
       let blankUniformSlices = 0;
       let budgetOmittedSlices = 0;
+      const headingOwnerSlice = headings.map((h) => ownerSliceIndexInSlices(slicesPlan, h.docY));
+      const formOwnerSlice = overlayForms.items.map((item) => ownerSliceIndexInSlices(slicesPlan, item.docY));
       let cappedHeadingsForms = 0;
+      let omittedUnderlayBudget = 0;
+      let rasterElementBudgetOmitted = 0;
+      let outOfBoundsFormFields = 0;
+      let rasterStaticFallbackFields = 0;
+      let laidOutElementTotal = 0;
+      let laidOutTextCharTotal = 0;
+      const jsonEncoder = new TextEncoder();
+      const NON_RESOURCE_JSON_RESERVE_BYTES = 2 * 1024 * 1024;
+      let acceptedResourceBase64Chars = 0;
+      let acceptedResourceCount = 0;
+      let resourcesJsonBytes = 2;
+      let pagesJsonBytes = 2;
+      let lastEmittedEndCss = 0;
+      let aggregateBudgetStopped = false;
       const sliceCanvas = document2.createElement("canvas");
       const encodeCanvas = document2.createElement("canvas");
       try {
         for (let i = 0; i < slicesPlan.length; i++) {
-          if ((_e = options.shouldCancel) == null ? void 0 : _e.call(options)) throw new Error("CANCELLED");
+          if ((_f = options.shouldCancel) == null ? void 0 : _f.call(options)) throw new Error("CANCELLED");
           const s = slicesPlan[i];
           if (s.top >= effectiveHeightCss - 0.01) break;
           const sliceH = Math.round(Math.min(s.height, effectiveHeightCss - s.top) * 1e3) / 1e3;
@@ -7809,15 +8436,161 @@ ${JSON.stringify(items)}`;
             }
             const mean = n ? sum / n : 0;
             sliceStd = n ? Math.sqrt(Math.max(0, sumSq / n - mean * mean)) : 0;
-            if (sliceStd < 1) blankUniformSlices++;
           } catch (e) {
+          }
+          const isBlankUniform = sliceStd < 1;
+          let pageCappedHere = 0;
+          const formFields = [];
+          const usedFormNames = /* @__PURE__ */ new Set();
+          const emittedTextElsOnPage = /* @__PURE__ */ new Set();
+          for (let fi = 0; fi < overlayForms.items.length; fi++) {
+            if (formOwnerSlice[fi] !== i) continue;
+            const item = overlayForms.items[fi];
+            const rawX = item.field.rect.x;
+            const rawW = item.field.rect.width;
+            const ix0 = Math.max(0, rawX);
+            const ix1 = Math.min(cssWidth, rawX + rawW);
+            const vTop = Math.max(s.top, item.docY);
+            const vBot = Math.min(s.top + sliceH, item.docY + item.heightCss);
+            if (ix1 <= ix0 || vBot <= vTop + 1e-6) {
+              outOfBoundsFormFields++;
+              continue;
+            }
+            if (formFields.length >= 200) {
+              pageCappedHere++;
+              continue;
+            }
+            let name = item.field.name;
+            let suffix = 2;
+            while (usedFormNames.has(name)) name = `${item.field.name.slice(0, 110)}__${suffix++}`;
+            usedFormNames.add(name);
+            const localY = Math.max(0, Math.min(sliceH - 0.5, vTop - s.top));
+            const fx = Math.max(0, Math.min(Math.round(ix0 * 1e3) / 1e3, Math.max(0, Math.round((cssWidth - 0.5) * 1e3) / 1e3)));
+            const fw = Math.min(Math.max(0.5, cssWidth - fx), Math.max(0.5, Math.round((ix1 - ix0) * 1e3) / 1e3));
+            formFields.push(__spreadProps(__spreadValues({}, item.field), {
+              name,
+              rect: {
+                x: Math.round(fx * 1e3) / 1e3,
+                y: Math.round(localY * 1e3) / 1e3,
+                width: Math.round(fw * 1e3) / 1e3,
+                height: Math.round(Math.max(0.5, Math.min(vBot - vTop, sliceH - localY)) * 1e3) / 1e3
+              }
+            }));
+            const itemEl = overlayForms.itemElements[fi];
+            if (itemEl) emittedTextElsOnPage.add(itemEl);
+          }
+          for (const m of maskCandidates) {
+            if (emittedTextElsOnPage.has(m.el)) continue;
+            const topDoc = m.isFixed && strategy === "viewport-sequence" ? s.top + m.vpTop : m.docY;
+            const botDoc = topDoc + m.h;
+            const visTop = Math.max(s.top, topDoc);
+            const visBot = Math.min(s.top + sliceH, botDoc);
+            const visL = Math.max(0, m.docX);
+            const visR = Math.min(cssWidth, m.docX + m.w);
+            if (visBot - visTop < 0.5 || visR - visL < 0.5) continue;
+            try {
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(visL * firstScale, (visTop - s.top) * firstScale, (visR - visL) * firstScale, (visBot - visTop) * firstScale);
+              ctx.clip();
+              ctx.fillStyle = m.color;
+              ctx.font = `${m.fontWeight} ${m.fontSize}px sans-serif`;
+              const baseline = (topDoc - s.top + Math.max(2, m.h * 0.72)) * firstScale;
+              ctx.fillText(m.value, (m.docX + 2) * firstScale, baseline, Math.max(1, (visR - visL) * firstScale));
+              ctx.restore();
+              rasterStaticFallbackFields++;
+            } catch (e) {
+            }
           }
           const encoded = encodeSliceImageWithinBudget(sliceCanvas, encodeCanvas, imageFormat, options.jpegQuality || 0.85);
           const ref = `img://raster-${i}`;
-          let rasterPlaced = false;
-          if (encoded.resource) {
+          const underlayCandidates = [];
+          for (const t of overlayTexts) {
+            const docY = t.__docTop;
+            if (docY < s.top - 0.5 || docY >= s.top + sliceH - 0.5) continue;
+            if (t.x >= cssWidth - 0.5) continue;
+            const copy = __spreadValues({}, t);
+            delete copy.__docTop;
+            const localY = Math.max(0, docY - s.top);
+            const localH = Math.min(t.height, sliceH - localY);
+            if (localH < 1) continue;
+            copy.y = Math.round(localY * 1e3) / 1e3;
+            copy.height = Math.round(localH * 1e3) / 1e3;
+            copy.width = Math.max(1, Math.round(Math.min(t.width, cssWidth - t.x) * 1e3) / 1e3);
+            underlayCandidates.push(copy);
+          }
+          const underlayBudget = applyRasterUnderlayBudget(
+            underlayCandidates,
+            Boolean(encoded.resource),
+            laidOutElementTotal,
+            laidOutTextCharTotal,
+            Math.max(0, slicesPlan.length - 1 - i)
+          );
+          const underlay = underlayBudget.kept;
+          const emitRaster = Boolean(encoded.resource) && underlayBudget.emitRaster;
+          const pageHeadings = [];
+          for (let hi = 0; hi < headings.length; hi++) {
+            if (headingOwnerSlice[hi] !== i) continue;
+            const h = headings[hi];
+            if (pageHeadings.length >= 200) {
+              pageCappedHere++;
+              continue;
+            }
+            pageHeadings.push({ level: h.level, text: h.text, y: Math.round(Math.max(0, Math.min(sliceH, h.docY - s.top)) * 1e3) / 1e3 });
+          }
+          const candidatePage = { blocks: [{
+            type: "layout",
+            sourceWidth: cssWidth,
+            sourceHeight: sliceH,
+            elements: [
+              ...underlay,
+              ...emitRaster && encoded.resource ? [{ type: "image", ref, x: 0, y: 0, width: cssWidth, height: sliceH, role: "raster", fit: "fill", radius: 0 }] : []
+            ],
+            links: linkLayout.links[i] || [],
+            destinations: linkLayout.destinations[i] || [],
+            headings: pageHeadings,
+            formFields
+          }] };
+          const pageJsonBytes = jsonEncoder.encode(JSON.stringify(candidatePage)).length;
+          const resourceEntryJsonBytes = emitRaster && encoded.resource ? jsonEncoder.encode(JSON.stringify(ref)).length + 1 + jsonEncoder.encode(JSON.stringify(encoded.resource)).length : 0;
+          const nextResourcesJsonBytes = emitRaster && encoded.resource ? resourcesJsonBytes + resourceEntryJsonBytes + (acceptedResourceCount > 0 ? 1 : 0) : resourcesJsonBytes;
+          const nextPagesJsonBytes = pagesJsonBytes + pageJsonBytes + (pages.length > 0 ? 1 : 0);
+          const overBase64Budget = emitRaster && encoded.resource !== null && acceptedResourceBase64Chars + encoded.resource.data.length > MAX_RASTER_TOTAL_RESOURCE_BASE64_CHARS;
+          const overJsonBudget = NON_RESOURCE_JSON_RESERVE_BYTES + nextResourcesJsonBytes + nextPagesJsonBytes > MAX_RASTER_REQUEST_JSON_BYTES;
+          if (overBase64Budget || overJsonBudget) {
+            aggregateBudgetStopped = true;
+            const omittedCount = Math.max(1, slicesPlan.slice(i).filter((item) => item.top < effectiveHeightCss - 0.01).length);
+            budgetOmittedSlices += omittedCount;
+            const omittedCoveragePct = (Math.min(1, lastEmittedEndCss / totalObservedDocHeight) * 100).toFixed(2);
+            loss({
+              code: "BUDGET_IMAGE_BYTES",
+              count: omittedCount,
+              bbox: null,
+              mechanism: "M5",
+              severity: "degraded",
+              reason: `Cumulative raster request budget reached (${(acceptedResourceBase64Chars / (1024 * 1024)).toFixed(2)} MiB base64 used); omitted ${omittedCount} further slice raster(s) to keep serialized request under Bridge 50 MiB limit`
+            });
+            loss({
+              code: "CONTENT_TRUNCATED",
+              count: 1,
+              bbox: null,
+              mechanism: "M5",
+              severity: "warn",
+              reason: `Visual-complete capture stopped at ${Math.round(lastEmittedEndCss)}px of observed ${Math.round(totalObservedDocHeight)}px (coverage=${omittedCoveragePct}%, stopReason=budget, cumulative raster resource budget exhausted)`
+            });
+            warnings.push(`\u9875\u9762\u5DF2\u6309\u5305\u7EDC\u622A\u65AD\uFF1A\u8986\u76D6 ${omittedCoveragePct}%\uFF08CONTENT_TRUNCATED\uFF0C\u539F\u56E0 budget\uFF09\uFF1A\u7D2F\u8BA1\u6805\u683C\u8D44\u6E90\u8D85\u8FC7\u8BF7\u6C42\u4F53\u5B89\u5168\u9884\u7B97\uFF0C\u5DF2\u505C\u6B62\u63A5\u6536\u540E\u7EED ${omittedCount} \u4E2A\u5207\u7247\u5E76\u8BB0 BUDGET_IMAGE_BYTES \u8D26\u672C\uFF08attestation=PARTIAL\uFF09`);
+            break;
+          }
+          if (isBlankUniform) blankUniformSlices++;
+          cappedHeadingsForms += pageCappedHere;
+          omittedUnderlayBudget += underlayBudget.omitted;
+          laidOutElementTotal += underlay.length + (emitRaster ? 1 : 0);
+          laidOutTextCharTotal += underlayBudget.textChars;
+          if (emitRaster && encoded.resource) {
             resources[ref] = encoded.resource;
-            rasterPlaced = true;
+            acceptedResourceBase64Chars += encoded.resource.data.length;
+            acceptedResourceCount++;
+            resourcesJsonBytes = nextResourcesJsonBytes;
             if (encoded.reencodedForBudget) {
               loss({
                 code: "LOSSY_ENCODING",
@@ -7829,6 +8602,20 @@ ${JSON.stringify(items)}`;
                 reason: `Slice ${i} exceeded 5 MiB at original encoding; re-encoded${encoded.quality !== null ? ` at JPEG quality ${encoded.quality}` : " as PNG"} with bitmap pixel scale ${encoded.pixelRatio} (spatial downsampling/lossy compression; sourceWidth/sourceHeight and CSS box unchanged via fit=fill)`
               });
             }
+          } else if (encoded.resource && !underlayBudget.emitRaster) {
+            rasterElementBudgetOmitted++;
+          } else if (encoded.failureReason === "encode-invalid") {
+            budgetOmittedSlices++;
+            loss({
+              code: "LOSSY_ENCODING",
+              count: 1,
+              bbox: { x: 0, y: Math.round(s.top * 1e3) / 1e3, width: cssWidth, height: sliceH },
+              mechanism: "M10",
+              severity: "degraded",
+              sliceIndex: i,
+              reason: `Slice ${i} image encoding returned invalid or empty data URL (encode-invalid, e.g. data:, or non-image/zero-byte base64); raster image element and resource omitted because no decodable bitmap exists`
+            });
+            warnings.push(`\u5207\u7247 ${i} \u56FE\u50CF\u7F16\u7801\u8FD4\u56DE\u65E0\u6548\u6216\u7A7A data URL\uFF08encode-invalid\uFF09\uFF0C\u5DF2\u7701\u7565\u6805\u683C\u56FE\u5143\u7D20\u4E0E\u8D44\u6E90\u5E76\u8BB0 LOSSY_ENCODING \u8D26\u672C\uFF08attestation=PARTIAL\uFF09`);
           } else {
             budgetOmittedSlices++;
             loss({
@@ -7842,55 +8629,6 @@ ${JSON.stringify(items)}`;
             });
             warnings.push(`\u5207\u7247 ${i} \u964D\u8D28\u4E0E\u964D\u91C7\u6837\u540E\u4ECD\u8D85\u8FC7\u5355\u56FE 5 MiB \u4E0A\u9650\uFF0C\u5DF2\u7701\u7565\u6805\u683C\u56FE\u5143\u7D20\u4E0E\u8D44\u6E90\u5E76\u8BB0 BUDGET_IMAGE_BYTES \u8D26\u672C\uFF08attestation \u975E PASS\uFF09`);
           }
-          const underlay = [];
-          for (const t of overlayTexts) {
-            const docY = t.__docTop;
-            if (docY < s.top - 0.5 || docY >= s.top + sliceH - 0.5) continue;
-            if (t.x >= cssWidth - 0.5) continue;
-            const copy = __spreadValues({}, t);
-            delete copy.__docTop;
-            const localY = Math.max(0, docY - s.top);
-            const localH = Math.min(t.height, sliceH - localY);
-            if (localH < 1) continue;
-            copy.y = Math.round(localY * 1e3) / 1e3;
-            copy.height = Math.round(localH * 1e3) / 1e3;
-            copy.width = Math.max(1, Math.round(Math.min(t.width, cssWidth - t.x) * 1e3) / 1e3);
-            underlay.push(copy);
-          }
-          const pageHeadings = [];
-          for (const h of headings) {
-            if (h.docY < s.top - 0.5 || h.docY >= s.top + sliceH) continue;
-            if (pageHeadings.length >= 200) {
-              cappedHeadingsForms++;
-              continue;
-            }
-            pageHeadings.push({ level: h.level, text: h.text, y: Math.round(Math.max(0, Math.min(sliceH, h.docY - s.top)) * 1e3) / 1e3 });
-          }
-          const formFields = [];
-          const usedFormNames = /* @__PURE__ */ new Set();
-          for (const item of overlayForms.items) {
-            if (item.docY < s.top - 0.5 || item.docY >= s.top + sliceH) continue;
-            if (formFields.length >= 200) {
-              cappedHeadingsForms++;
-              continue;
-            }
-            let name = item.field.name;
-            let suffix = 2;
-            while (usedFormNames.has(name)) name = `${item.field.name.slice(0, 110)}__${suffix++}`;
-            usedFormNames.add(name);
-            const localY = Math.max(0, Math.min(sliceH - 0.5, item.docY - s.top));
-            const fx = Math.max(0, Math.min(Math.max(0, cssWidth - 1), item.field.rect.x));
-            const fw = Math.max(0.5, Math.min(item.field.rect.width, cssWidth - fx));
-            formFields.push(__spreadProps(__spreadValues({}, item.field), {
-              name,
-              rect: {
-                x: Math.round(fx * 1e3) / 1e3,
-                y: Math.round(localY * 1e3) / 1e3,
-                width: Math.round(fw * 1e3) / 1e3,
-                height: Math.round(Math.max(0.5, Math.min(item.heightCss, sliceH - localY)) * 1e3) / 1e3
-              }
-            }));
-          }
           if (s.forced && strategy !== "viewport-sequence") {
             const cutY = Math.max(0, Math.round(Math.min(s.top + sliceH, Math.max(0, effectiveHeightCss - 1)) * 1e3) / 1e3);
             loss({
@@ -7903,20 +8641,10 @@ ${JSON.stringify(items)}`;
               reason: `Forced raster slice cut at document y=${cutY}px (after ${Math.round(sliceH)}px slice) because no blank row existed before page-height limit`
             });
           }
-          pages.push({ blocks: [{
-            type: "layout",
-            sourceWidth: cssWidth,
-            sourceHeight: sliceH,
-            elements: [
-              ...underlay,
-              ...rasterPlaced ? [{ type: "image", ref, x: 0, y: 0, width: cssWidth, height: sliceH, role: "raster", fit: "fill", radius: 0 }] : []
-            ],
-            links: linkLayout.links[i] || [],
-            destinations: linkLayout.destinations[i] || [],
-            headings: pageHeadings,
-            formFields
-          }] });
-          (_f = options.onProgress) == null ? void 0 : _f.call(options, i + 1, slicesPlan.length, "pages");
+          pages.push(candidatePage);
+          pagesJsonBytes = nextPagesJsonBytes;
+          lastEmittedEndCss = Math.max(lastEmittedEndCss, s.top + sliceH);
+          (_g = options.onProgress) == null ? void 0 : _g.call(options, i + 1, slicesPlan.length, "pages");
         }
       } finally {
         sliceCanvas.width = 1;
@@ -7927,22 +8655,141 @@ ${JSON.stringify(items)}`;
       if (cappedHeadingsForms > 0) {
         loss({ code: "PAGE_BUDGET_REACHED", count: cappedHeadingsForms, bbox: null, mechanism: "M5", severity: "warn", reason: `${cappedHeadingsForms} raster overlay headings/form fields exceeded 200-per-page limit and were omitted` });
       }
+      if (omittedUnderlayBudget > 0) {
+        loss({
+          code: "PAGE_BUDGET_REACHED",
+          count: omittedUnderlayBudget,
+          bbox: null,
+          mechanism: "M5",
+          severity: "warn",
+          reason: `${omittedUnderlayBudget} raster underlay text items omitted to enforce layout budgets (4000 elements/page incl. raster image, 30000 total elements, 600000 UTF-16 text chars)`
+        });
+        warnings.push(`\u6805\u683C\u5E95\u5C42\u6587\u672C\u8D85\u51FA\u5143\u7D20/\u5B57\u7B26\u9884\u7B97\uFF0C\u5DF2\u7701\u7565 ${omittedUnderlayBudget} \u6761\u5E76\u8BB0 PAGE_BUDGET_REACHED\uFF08attestation \u975E PASS\uFF09`);
+      }
+      if (rasterElementBudgetOmitted > 0) {
+        loss({
+          code: "PAGE_BUDGET_REACHED",
+          count: rasterElementBudgetOmitted,
+          bbox: null,
+          mechanism: "M5",
+          severity: "warn",
+          reason: `${rasterElementBudgetOmitted} raster image(s) omitted because global 30000 layout element budget is fully used by reserved raster slots`
+        });
+        warnings.push(`\u6805\u683C\u56FE\u5143\u7D20\u8D85\u51FA\u5168\u5C40 30000 \u5E03\u5C40\u5143\u7D20\u9884\u7B97\uFF0C\u5DF2\u7701\u7565 ${rasterElementBudgetOmitted} \u5F20\u6805\u683C\u5143\u7D20\u5E76\u8BB0 PAGE_BUDGET_REACHED\uFF08attestation \u975E PASS\uFF09`);
+      }
+      if (outOfBoundsFormFields > 0) {
+        loss({
+          code: "PAGE_BUDGET_REACHED",
+          count: outOfBoundsFormFields,
+          bbox: null,
+          mechanism: "M5",
+          severity: "warn",
+          reason: `${outOfBoundsFormFields} raster form fields outside page horizontal bounds [0, ${cssWidth}) or vertical slice bounds omitted (empty horizontal or vertical intersection)`
+        });
+        warnings.push(`\u8D85\u51FA\u9875\u9762\u6C34\u5E73\u6216\u5782\u76F4\u8FB9\u754C\u7684\u8868\u5355\u5B57\u6BB5\u5DF2\u7701\u7565 ${outOfBoundsFormFields} \u9879\uFF08PAGE_BUDGET_REACHED\uFF09`);
+      }
+      if (rasterStaticFallbackFields > 0) {
+        warnings.push(`#141 \u5B57\u6BB5\u672A\u5728\u67D0\u9875\u8F93\u51FA\u7684\u573A\u666F\u5DF2\u5C06 ${rasterStaticFallbackFields} \u5904\u539F\u503C\u4EE5\u9759\u6001\u6587\u5B57\u56DE\u586B\u8BE5\u9875\u6805\u683C\uFF0C\u907F\u514D\u63A7\u4EF6\u6587\u5B57\u51ED\u7A7A\u6D88\u5931`);
+      }
+      if (underlaySourceStats.charTruncatedLines > 0) {
+        loss({
+          code: "UNSUPPORTED_TEXT",
+          count: underlaySourceStats.charTruncatedLines,
+          bbox: { x: 0, y: 0, width: Math.max(1, cssWidth), height: 1 },
+          mechanism: "M8",
+          severity: "warn",
+          category: "F6",
+          reason: `${underlaySourceStats.charTruncatedLines} raster underlay text line(s) truncated to 2,000 characters (${underlaySourceStats.charTruncatedChars} UTF-16 code units omitted)`
+        });
+        warnings.push(`${underlaySourceStats.charTruncatedLines} \u6761\u6805\u683C\u5E95\u5C42\u6587\u672C\u8D85\u957F\u622A\u65AD\u81F3 2,000 \u5B57\u7B26\uFF08\u7701\u7565 ${underlaySourceStats.charTruncatedChars} \u7801\u5143\uFF0CUNSUPPORTED_TEXT\uFF09`);
+      }
+      if (underlaySourceStats.nodeBudgetOmitted > 0) {
+        loss({
+          code: "PAGE_BUDGET_REACHED",
+          count: underlaySourceStats.nodeBudgetOmitted,
+          bbox: null,
+          mechanism: "M5",
+          severity: "warn",
+          reason: `${underlaySourceStats.nodeBudgetOmitted} non-empty raster underlay text nodes omitted after reaching the 20,000 text-node collection budget`
+        });
+        warnings.push(`\u6805\u683C\u5E95\u5C42\u6587\u672C\u8D85\u51FA 20,000 \u8282\u70B9\u91C7\u96C6\u9884\u7B97\uFF0C\u5DF2\u7701\u7565 ${underlaySourceStats.nodeBudgetOmitted} \u4E2A\u975E\u7A7A\u6587\u672C\u8282\u70B9\uFF08PAGE_BUDGET_REACHED\uFF09`);
+      }
+      if (underlaySourceStats.incompleteLayoutCount > 0) {
+        loss({
+          code: "UNSUPPORTED_TEXT",
+          count: underlaySourceStats.incompleteLayoutCount,
+          bbox: { x: 0, y: 0, width: Math.max(1, cssWidth), height: 1 },
+          mechanism: "M8",
+          severity: "warn",
+          category: "F6",
+          reason: `${underlaySourceStats.incompleteLayoutCount} raster underlay text node(s) had incomplete browser line layout; emitted text layer may be partial`
+        });
+        warnings.push(`${underlaySourceStats.incompleteLayoutCount} \u4E2A\u6805\u683C\u5E95\u5C42\u6587\u672C\u8282\u70B9\u884C\u5E03\u5C40\u4E0D\u5B8C\u6574\uFF08UNSUPPORTED_TEXT\uFF0Cattestation=PARTIAL\uFF09`);
+      }
       if (!pages.length) throw new Error("EMPTY_PAGE");
-      const coverageRatio = totalObservedDocHeight > 0 ? Math.min(1, effectiveHeightCss / totalObservedDocHeight) : 1;
+      const retainedDestIds = /* @__PURE__ */ new Set();
+      for (const pg of pages) {
+        for (const blk of pg.blocks) {
+          if (blk.type !== "layout") continue;
+          const dests = Array.isArray(blk.destinations) ? blk.destinations : [];
+          for (const d of dests) retainedDestIds.add(d.id);
+        }
+      }
+      const droppedGotoBoxes = [];
+      let droppedGotoCount = 0;
+      for (const pg of pages) {
+        for (const blk of pg.blocks) {
+          if (blk.type !== "layout") continue;
+          const links = Array.isArray(blk.links) ? blk.links : [];
+          const keptLinks = [];
+          for (const link of links) {
+            if (link.action && link.action.type === "goto" && !retainedDestIds.has(link.action.destination)) {
+              droppedGotoCount++;
+              const frag = link.fragments && link.fragments[0];
+              droppedGotoBoxes.push(frag && frag.width > 0 && frag.height > 0 ? { x: frag.x, y: frag.y, width: frag.width, height: frag.height } : { x: 0, y: 0, width: Math.max(1, Math.round(cssWidth)), height: 1 });
+              continue;
+            }
+            keptLinks.push(link);
+          }
+          if (keptLinks.length !== links.length) blk.links = keptLinks;
+        }
+      }
+      for (const box of droppedGotoBoxes.slice(0, 200)) {
+        loss({
+          code: "LINK_SKIPPED",
+          count: 1,
+          bbox: box,
+          mechanism: "M12",
+          severity: "warn",
+          reason: "Internal goto target lies in a slice omitted by budget/page limit; dangling link removed to keep destination closure"
+        });
+      }
+      if (droppedGotoCount > 200) {
+        loss({
+          code: "LINK_SKIPPED",
+          count: droppedGotoCount - 200,
+          bbox: droppedGotoBoxes[0],
+          mechanism: "M12",
+          severity: "warn",
+          reason: `Summary entry: ${droppedGotoCount - 200} additional goto links removed because their destination slices were omitted by budget/page limit`
+        });
+      }
+      const outputHeightCss = aggregateBudgetStopped ? Math.max(1, Math.min(effectiveHeightCss, lastEmittedEndCss)) : effectiveHeightCss;
+      const coverageRatio = totalObservedDocHeight > 0 ? Math.min(1, outputHeightCss / totalObservedDocHeight) : 1;
       const envelope = buildDefaultEnvelope({
         strategy,
         interactionState,
         hCap,
         pCap,
-        finalHeightPx: effectiveHeightCss,
+        finalHeightPx: outputHeightCss,
         coverageRatio,
-        stopReason,
+        stopReason: aggregateBudgetStopped ? "budget" : stopReason,
         frozen: true,
-        snapshotId: fingerprintText(`${strategy}|${interactionState}|${hCap}|${pCap}|${effectiveHeightCss}|${cssWidth}|${document2.title}`)
+        snapshotId: fingerprintText(`${strategy}|${interactionState}|${hCap}|${pCap}|${outputHeightCss}|${cssWidth}|${document2.title}`)
       });
       const finalLosses = finalizeLosses(losses);
       const attestation = {
-        status: budgetOmittedSlices > 0 ? "PARTIAL" : "NOT_RUN",
+        status: budgetOmittedSlices > 0 || omittedUnderlayBudget > 0 || rasterElementBudgetOmitted > 0 || underlaySourceOmissions > 0 ? "PARTIAL" : "NOT_RUN",
         scope: "reference-raster",
         referenceRasterizer: "",
         dpi: 0,
@@ -7962,7 +8809,7 @@ ${JSON.stringify(items)}`;
           version: 4,
           meta: {
             title: document2.title.trim().slice(0, 300) || "Untitled",
-            sourceUrl: ((_g = document2.location) == null ? void 0 : _g.href) || "",
+            sourceUrl: ((_h = document2.location) == null ? void 0 : _h.href) || "",
             createdAt: (/* @__PURE__ */ new Date()).toISOString(),
             layout: "visual-complete",
             captureMode: "visual-complete",
@@ -7992,19 +8839,13 @@ ${JSON.stringify(items)}`;
         } catch (e) {
         }
       }
-      for (let i = uiRestores.length - 1; i >= 0; i--) {
-        try {
-          uiRestores[i]();
-        } catch (e) {
-        }
-      }
       for (let i = detailsRestores.length - 1; i >= 0; i--) {
         try {
           detailsRestores[i].el.open = detailsRestores[i].open;
         } catch (e) {
         }
       }
-      view.scrollTo(0, 0);
+      view.scrollTo(origScrollX, origScrollY);
       if (freezeStyle.parentNode) freezeStyle.parentNode.removeChild(freezeStyle);
       if (uiHideStyle.parentNode) uiHideStyle.parentNode.removeChild(uiHideStyle);
     }
@@ -8166,6 +9007,7 @@ ${JSON.stringify(items)}`;
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
   var IMAGE_CONCURRENCY = 4;
+  var FINAL_REQUEST_SAFE_BYTES = 48 * 1024 * 1024;
   var PAGE_BUDGET_MS = 18e4;
   var IMAGE_BUDGET_MS = 9e4;
   var TOTAL_BUDGET_MS = 8 * 6e4;
@@ -8223,7 +9065,10 @@ ${JSON.stringify(items)}`;
     }
     if (d && d.documentElement) {
       try {
+        const prior = d.getElementById("pdf-blitzkrieg-limitations");
+        if (prior && prior.parentNode) prior.parentNode.removeChild(prior);
         const panel = d.createElement("div");
+        panel.id = "pdf-blitzkrieg-limitations";
         panel.setAttribute("role", "status");
         panel.setAttribute("data-blitzkrieg-limitations", "1");
         panel.style.cssText = "position:fixed;left:12px;bottom:64px;max-width:min(90vw,520px);max-height:35vh;overflow:auto;z-index:2147483646;background:#17243b;color:#fff;padding:12px 14px;border-radius:10px;font:13px/1.5 system-ui;white-space:pre-wrap";
@@ -8241,6 +9086,90 @@ ${JSON.stringify(items)}`;
       }
     }
     return shown;
+  }
+  function enforceFinalRequestBudget(extracted, maxBytes = FINAL_REQUEST_SAFE_BYTES) {
+    const encoder = new TextEncoder();
+    const byteLen = (value) => encoder.encode(JSON.stringify(value)).length;
+    const bytesBefore = byteLen(extracted.contract);
+    if (bytesBefore < maxBytes) {
+      return { removedForms: 0, removedHeadings: 0, bytesBefore, bytesAfter: bytesBefore };
+    }
+    const formArrays = [];
+    const headingArrays = [];
+    for (let pi = extracted.contract.pages.length - 1; pi >= 0; pi--) {
+      const blocks = extracted.contract.pages[pi].blocks;
+      for (let bi = blocks.length - 1; bi >= 0; bi--) {
+        const block = blocks[bi];
+        if (block.type !== "layout") continue;
+        if (Array.isArray(block.formFields)) formArrays.push(block.formFields);
+        if (Array.isArray(block.headings)) headingArrays.push(block.headings);
+      }
+    }
+    const prevLosses = (extracted.contract.losses || []).filter(
+      (l) => !(l.code === "PAGE_BUDGET_REACHED" && typeof l.reason === "string" && l.reason.includes("Final request budget exceeded after loading images"))
+    );
+    const warnMarker = "\u6700\u7EC8\u8BF7\u6C42\u4F53\u9884\u7B97\uFF08\u542B\u5DF2\u52A0\u8F7D\u56FE\u7247\uFF09\u8D85\u51FA\u5B89\u5168\u9608\u503C";
+    extracted.warnings = (extracted.warnings || []).filter((w) => !String(w).includes(warnMarker));
+    let removedForms = 0;
+    let removedHeadings = 0;
+    for (let round = 0; round < 32; round++) {
+      let est = byteLen(extracted.contract);
+      const drainPool = (pool, isForm) => {
+        for (const arr of pool) {
+          while (arr.length > 0 && est >= maxBytes) {
+            const item = arr[arr.length - 1];
+            arr.pop();
+            est -= byteLen(item) + (arr.length > 0 ? 1 : 0);
+            if (isForm) removedForms++;
+            else removedHeadings++;
+          }
+          if (est < maxBytes) break;
+        }
+      };
+      drainPool(formArrays, true);
+      est = byteLen(extracted.contract);
+      if (est >= maxBytes) drainPool(headingArrays, false);
+      if (removedForms > 0 || removedHeadings > 0) {
+        const added = [];
+        if (removedForms > 0) {
+          added.push({
+            code: "PAGE_BUDGET_REACHED",
+            count: removedForms,
+            bbox: null,
+            mechanism: "M5",
+            severity: "warn",
+            reason: `Final request budget exceeded after loading images; omitted ${removedForms} form field(s) deterministically (last page backward) to keep POST body under ${maxBytes} bytes`
+          });
+        }
+        if (removedHeadings > 0) {
+          added.push({
+            code: "PAGE_BUDGET_REACHED",
+            count: removedHeadings,
+            bbox: null,
+            mechanism: "M5",
+            severity: "warn",
+            reason: `Final request budget exceeded after loading images; omitted ${removedHeadings} heading(s) deterministically (last page backward) to keep POST body under ${maxBytes} bytes`
+          });
+        }
+        extracted.contract.losses = finalizeLosses([...prevLosses, ...added]);
+      } else {
+        extracted.contract.losses = finalizeLosses(prevLosses);
+      }
+      if (extracted.contract.attestation) extracted.contract.attestation.status = "PARTIAL";
+      else extracted.contract.attestation = { status: "PARTIAL", scope: "contract-geometry", referenceRasterizer: "", dpi: 0, mad: null, deltaGt8Ratio: null };
+      const bytesNow = byteLen(extracted.contract);
+      if (bytesNow < maxBytes) {
+        if (removedForms > 0 || removedHeadings > 0) {
+          extracted.warnings.push(`\u6700\u7EC8\u8BF7\u6C42\u4F53\u9884\u7B97\uFF08\u542B\u5DF2\u52A0\u8F7D\u56FE\u7247\uFF09\u8D85\u51FA\u5B89\u5168\u9608\u503C\uFF0C\u5DF2\u4ECE\u540E\u5F80\u524D\u786E\u5B9A\u6027\u88C1\u526A\u8868\u5355\u5B57\u6BB5 ${removedForms} \u9879\u3001\u6807\u9898 ${removedHeadings} \u9879\uFF08PAGE_BUDGET_REACHED\uFF0Cattestation=PARTIAL\uFF0C\u6700\u7EC8 ${bytesNow} B\uFF09`);
+        }
+        return { removedForms, removedHeadings, bytesBefore, bytesAfter: bytesNow };
+      }
+      const allEmpty = formArrays.every((a) => a.length === 0) && headingArrays.every((a) => a.length === 0);
+      if (allEmpty || round === 31) {
+        throw new Error("REQUEST_BUDGET_EXCEEDED");
+      }
+    }
+    throw new Error("REQUEST_BUDGET_EXCEEDED");
   }
   function pushContractLoss(extracted, entry) {
     extracted.contract.losses = finalizeLosses([...extracted.contract.losses || [], entry]);
@@ -8853,6 +9782,7 @@ ${JSON.stringify(items)}`;
     }
     async generate(extracted) {
       var _a;
+      enforceFinalRequestBudget(extracted);
       this.status("\u6B63\u5728\u63D0\u4EA4\u751F\u6210\u4EFB\u52A1\u2026");
       let job = null;
       const submittedAt = this.now();
