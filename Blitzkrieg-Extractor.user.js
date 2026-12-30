@@ -3364,256 +3364,255 @@
     return /[\uD800-\uDBFF]$/.test(sliced) ? sliced.slice(0, -1) : sliced;
   }
   var SPLITTABLE_SOFT_SPAN_RATIO = 0.42;
+  var DEFAULT_ELASTIC_OVERFLOW_RATIO = 0.4;
+  var DEFAULT_CARD_ELASTIC_OVERFLOW_RATIO = 0.45;
+  function clampFinite(value, fallback, min, max) {
+    const v = value === void 0 || !Number.isFinite(value) ? fallback : value;
+    return Math.max(min, Math.min(max, v));
+  }
+  function buildMergedProtectedSpans(protectedSpans, sourceHeight) {
+    const raw = protectedSpans.filter((span) => Number.isFinite(span.top) && Number.isFinite(span.bottom) && span.bottom > span.top).map((span) => ({ top: Math.max(0, span.top), bottom: Math.min(sourceHeight, span.bottom) })).filter((span) => span.bottom > span.top).sort((a, b) => a.top - b.top || a.bottom - b.bottom);
+    const merged = [];
+    for (const span of raw) {
+      const last = merged[merged.length - 1];
+      if (last && span.top < last.bottom - 1e-6) last.bottom = Math.max(last.bottom, span.bottom);
+      else merged.push(__spreadValues({}, span));
+    }
+    return merged;
+  }
+  function lowerBoundNum(values, target) {
+    let lo = 0, hi = values.length;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      if (values[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  function createTextLineCutTester(merged) {
+    const mergedTops = merged.map((s) => s.top);
+    return (candidate) => {
+      if (!merged.length) return false;
+      const index = lowerBoundNum(mergedTops, candidate) - 1;
+      if (index < 0) return false;
+      const interval = merged[index];
+      return candidate > interval.top + 0.5 && candidate < interval.bottom - 0.5;
+    };
+  }
+  function createSoftCutEvaluator(softRaw, softTops, idealHeight) {
+    return (candidate) => {
+      let idx = lowerBoundNum(softTops, candidate - 0.5) - 1;
+      let cuts = false, hasShort = false, count = 0, steps = 0;
+      while (idx >= 0 && steps < 64) {
+        const span = softRaw[idx];
+        if (span.bottom - 0.5 <= candidate) {
+          if (span.top + span.bottom < candidate - idealHeight) break;
+          idx--;
+          steps++;
+          continue;
+        }
+        cuts = true;
+        count++;
+        if (span.atomic || span.bottom - span.top < idealHeight * SPLITTABLE_SOFT_SPAN_RATIO) hasShort = true;
+        idx--;
+        steps++;
+      }
+      return { cuts, hasShort, count };
+    };
+  }
+  function capForSliceCut(top, end, cfg) {
+    let capH = cfg.idealHeight * cfg.normalCap;
+    const bottomSpanH = cfg.softBottomRounds.get(end);
+    if (bottomSpanH !== void 0 && bottomSpanH >= cfg.idealHeight * 0.35 && end > top + cfg.idealHeight - 1) {
+      capH = cfg.idealHeight * cfg.maxCap;
+    }
+    return Math.min(cfg.sourceHeight, top + capH);
+  }
+  function evaluateSliceCandidate(top, rawEnd, isFinal, allowTextCut, cfg) {
+    const end = isFinal ? cfg.sourceHeight : Math.round(rawEnd);
+    const h = end - top;
+    if (h <= 0.5) return null;
+    if (isFinal ? end !== cfg.sourceHeight : end >= cfg.sourceHeight - 0.5) return null;
+    if (h > capForSliceCut(top, end, cfg) - top + 0.5) return null;
+    if (!isFinal && h < cfg.tinySlice) return null;
+    const textCut = cfg.cutsTextLine(end);
+    let textPenalty = 0;
+    if (textCut) {
+      if (!allowTextCut || h > cfg.idealHeight + 0.5) return null;
+      textPenalty = 1e5 + cfg.countCutSpans(end) * 1e4;
+    }
+    const sc = cfg.softCutInfo(end);
+    const softPenalty = !isFinal && sc.cuts ? sc.hasShort ? 600 * sc.count : 8 * sc.count : 0;
+    const r = h / cfg.idealHeight;
+    if (!isFinal && r < 0.45) return null;
+    const under = r < 1 ? (1 - r) * 4.6 : 0;
+    const over = r > 1 ? (r - 1) * (isFinal ? 2.8 : 2.6) : 0;
+    const minFillPen = r < cfg.minFill ? (cfg.minFill - r) * 26 : 0;
+    const tinyPen = isFinal && h < cfg.tinySlice && top > 0 ? 0.8 : 0;
+    const pagePen = isFinal ? 0.3 : 1;
+    const forced = !isFinal && (sc.cuts || textCut || !cfg.sortedSet.has(end));
+    return { end, cost: textPenalty + softPenalty + under + over + minFillPen + tinyPen + pagePen, forced };
+  }
+  function collectPoolCandidates(top, cfg) {
+    const pool = /* @__PURE__ */ new Set();
+    const maxInterior = cfg.sourceHeight - 0.5;
+    const add = (v) => {
+      if (Number.isFinite(v) && v > top + 0.5 && v < maxInterior) pool.add(Math.round(v));
+    };
+    add(top + cfg.idealHeight);
+    add(top + cfg.idealHeight * cfg.normalCap);
+    add(top + cfg.idealHeight * cfg.minFill);
+    const hiY = Math.min(maxInterior, top + cfg.idealHeight * cfg.maxCap);
+    const loIdx = lowerBoundNum(cfg.sorted, top + cfg.tinySlice);
+    const hiIdx = lowerBoundNum(cfg.sorted, hiY);
+    if (hiIdx > loIdx) {
+      const idealIdx = lowerBoundNum(cfg.sorted, top + cfg.idealHeight);
+      for (let d = -12; d <= 12; d++) {
+        const idx = idealIdx + d;
+        if (idx >= loIdx && idx < hiIdx) pool.add(cfg.sorted[idx]);
+      }
+      const spanCount = hiIdx - loIdx;
+      for (let s = 0; s < 6; s++) {
+        const idx = loIdx + Math.min(spanCount - 1, Math.floor(spanCount * s / 6));
+        pool.add(cfg.sorted[idx]);
+      }
+    }
+    return Array.from(pool);
+  }
+  var BRANCH_LIMIT = 10;
+  var MAX_FRONTIER = 48;
+  function runLayeredElasticPlan(cfg, allowTextCut) {
+    const root = { pos: 0, cost: 0, prev: null, forced: false };
+    let layer = /* @__PURE__ */ new Map([[0, root]]);
+    let bestEnd = null;
+    let lastNonEmpty = [root];
+    for (let page = 0; page < cfg.limit; page++) {
+      cfg.check();
+      const current = Array.from(layer.values());
+      const nextMap = /* @__PURE__ */ new Map();
+      let stateIdx = 0;
+      for (const node of current) {
+        if (stateIdx++ % 16 === 0) cfg.check();
+        const pool = collectPoolCandidates(node.pos, cfg);
+        const scored = [];
+        for (const raw of pool) {
+          const ev = evaluateSliceCandidate(node.pos, raw, false, allowTextCut, cfg);
+          if (ev) scored.push(ev);
+        }
+        scored.sort((a, b) => a.cost - b.cost || Math.abs(a.end - node.pos - cfg.idealHeight) - Math.abs(b.end - node.pos - cfg.idealHeight));
+        const branch = scored.slice(0, BRANCH_LIMIT);
+        for (const cand of branch) {
+          const nextNode = { pos: cand.end, cost: node.cost + cand.cost, prev: node, forced: cand.forced };
+          const prev = nextMap.get(cand.end);
+          if (!prev || nextNode.cost < prev.cost) nextMap.set(cand.end, nextNode);
+        }
+        const fin = evaluateCandidateFinal(node.pos, cfg, allowTextCut);
+        if (fin && (!bestEnd || node.cost + fin.cost < bestEnd.cost)) {
+          bestEnd = { cost: node.cost + fin.cost, node };
+        }
+      }
+      const sortedNext = Array.from(nextMap.values()).sort((a, b) => a.cost - b.cost || a.pos - b.pos);
+      const keep = sortedNext.slice(0, MAX_FRONTIER);
+      layer = new Map(keep.map((n) => [n.pos, n]));
+      if (layer.size === 0) break;
+      lastNonEmpty = Array.from(layer.values());
+    }
+    if (bestEnd) {
+      return { chain: collectNodeChain(bestEnd.node), complete: true };
+    }
+    let bestNode = lastNonEmpty[0] || root;
+    for (const n of lastNonEmpty) {
+      if (n.pos > bestNode.pos + 0.01 || Math.abs(n.pos - bestNode.pos) <= 0.01 && n.cost < bestNode.cost) bestNode = n;
+    }
+    return { chain: collectNodeChain(bestNode), complete: false };
+  }
+  function evaluateCandidateFinal(top, cfg, allowTextCut) {
+    return evaluateSliceCandidate(top, cfg.sourceHeight, true, allowTextCut, cfg);
+  }
+  function collectNodeChain(terminal) {
+    const chain = [];
+    for (let cur = terminal; cur && cur.prev; cur = cur.prev) chain.push(cur);
+    chain.reverse();
+    return chain;
+  }
+  function chainToSlices(chain, complete, sourceHeight) {
+    const slices = [];
+    const flags = [];
+    let top = 0;
+    for (const node of chain) {
+      const end = Math.min(sourceHeight, node.pos);
+      if (end - top > 0.01) {
+        slices.push({ top, height: end - top });
+        flags.push(node.forced);
+        top = end;
+      }
+    }
+    if (complete && sourceHeight - top > 1e-3) {
+      slices.push({ top, height: sourceHeight - top });
+      flags.push(false);
+      top = sourceHeight;
+    }
+    return { slices, flags };
+  }
   function planStructuredSlices(sourceHeight, idealHeight, boundaries, maxPages = MAX_STRUCTURED_PAGES, protectedSpans = [], options = {}) {
     var _a;
     if (!Number.isFinite(sourceHeight) || sourceHeight < 1) return { slices: [], truncated: false, linesCut: 0, forcedCuts: [] };
     if (!Number.isFinite(idealHeight) || idealHeight <= 0) throw new Error("EMPTY_PAGE");
     const limit = Number.isFinite(maxPages) ? Math.max(1, Math.min(MAX_STRUCTURED_PAGES, Math.floor(maxPages))) : MAX_STRUCTURED_PAGES;
-    const check = () => {
-      var _a2;
-      if ((_a2 = options.shouldCancel) == null ? void 0 : _a2.call(options)) throw new Error("CANCELLED");
-    };
-    const rawSpans = protectedSpans.filter((span) => Number.isFinite(span.top) && Number.isFinite(span.bottom) && span.bottom > span.top).map((span) => ({ top: Math.max(0, span.top), bottom: Math.min(sourceHeight, span.bottom) })).filter((span) => span.bottom > span.top).sort((a, b) => a.top - b.top || a.bottom - b.bottom);
-    const merged = [];
-    for (const span of rawSpans) {
-      const last = merged[merged.length - 1];
-      if (last && span.top <= last.bottom) last.bottom = Math.max(last.bottom, span.bottom);
-      else merged.push(__spreadValues({}, span));
-    }
+    const normalOver = clampFinite(options.elasticOverflowRatio, DEFAULT_ELASTIC_OVERFLOW_RATIO, 0, DEFAULT_CARD_ELASTIC_OVERFLOW_RATIO);
+    const cardOver = clampFinite(options.cardElasticOverflowRatio, DEFAULT_CARD_ELASTIC_OVERFLOW_RATIO, normalOver, DEFAULT_CARD_ELASTIC_OVERFLOW_RATIO);
+    const minFill = clampFinite(options.minFillRatio, 0.78, 0.3, 0.9);
+    const merged = buildMergedProtectedSpans(protectedSpans, sourceHeight);
+    const rawSpans = protectedSpans.filter((span) => Number.isFinite(span.top) && Number.isFinite(span.bottom) && span.bottom > span.top).map((span) => ({ top: Math.max(0, span.top), bottom: Math.min(sourceHeight, span.bottom) })).filter((span) => span.bottom > span.top);
     const softRaw = ((_a = options.softSpans) != null ? _a : []).filter((span) => Number.isFinite(span.top) && Number.isFinite(span.bottom) && span.bottom > span.top).map((span) => __spreadValues({ top: Math.max(0, span.top), bottom: Math.min(sourceHeight, span.bottom) }, span.atomic ? { atomic: true } : {})).filter((span) => span.bottom > span.top).sort((a, b) => a.top - b.top || a.bottom - b.bottom);
-    const softCut = (candidate) => {
-      let cuts = false;
-      let hasShort = false;
-      for (const span of softRaw) {
-        if (span.top - candidate > 0.5) break;
-        if (!(span.top + 0.5 < candidate && candidate < span.bottom - 0.5)) continue;
-        cuts = true;
-        if (span.atomic || span.bottom - span.top < idealHeight * SPLITTABLE_SOFT_SPAN_RATIO) hasShort = true;
-      }
-      return { cuts, hasShort };
-    };
-    const upperBoundTop = (candidate) => {
-      let lo = 0, hi = merged.length;
-      while (lo < hi) {
-        const mid = lo + hi >> 1;
-        if (merged[mid].top < candidate) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo - 1;
-    };
-    const cutsTextLine = (candidate) => {
-      if (!merged.length) return false;
-      const index = upperBoundTop(candidate);
-      if (index < 0) return false;
-      const interval = merged[index];
-      return candidate > interval.top + 0.5 && candidate < interval.bottom - 0.5;
-    };
-    const lowerBoundSorted = (values, target) => {
-      let lo = 0, hi = values.length;
-      while (lo < hi) {
-        const mid = lo + hi >> 1;
-        if (values[mid] < target) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo;
-    };
+    const softTops = softRaw.map((s) => s.top);
+    const softBottomRounds = /* @__PURE__ */ new Map();
+    for (const span of softRaw) softBottomRounds.set(Math.round(span.bottom), span.bottom - span.top);
     const lineBottoms = merged.map((span) => Math.ceil(span.bottom - 1e-6));
     const softEdges = softRaw.flatMap((span) => [Math.round(span.top), Math.round(span.bottom)]);
     const sorted = Array.from(new Set([...boundaries, ...lineBottoms, ...softEdges].filter((value) => Number.isFinite(value) && value > 0 && value < sourceHeight).map((value) => Math.round(value)))).sort((a, b) => a - b);
-    const tinySlice = Math.min(44, idealHeight * 0.08);
-    const computeCoreEnd = (pageTop) => {
-      var _a2;
-      const remaining = sourceHeight - pageTop;
-      const height = Math.min(idealHeight, remaining);
-      const minimum = Math.min(idealHeight * 0.72, remaining);
-      const startIndex = lowerBoundSorted(sorted, Math.max(pageTop + minimum, pageTop + 1.001));
-      let best = null;
-      let bestTallCard = null;
-      for (let index = startIndex; index < sorted.length; index++) {
-        if ((index - startIndex) % 64 === 0) check();
-        const candidate = sorted[index];
-        if (candidate > pageTop + height) break;
-        if (sourceHeight - candidate < 8) continue;
-        if (cutsTextLine(candidate)) continue;
-        const soft = softCut(candidate);
-        if (!soft.cuts) {
-          if (best === null || candidate > best) best = candidate;
-        } else if (!soft.hasShort) {
-          if (bestTallCard === null || candidate > bestTallCard) bestTallCard = candidate;
-        }
-      }
-      let end = (_a2 = best != null ? best : bestTallCard) != null ? _a2 : pageTop + height;
-      if (best === null && bestTallCard === null && (merged.length || softRaw.length)) {
-        const ideal = pageTop + height;
-        const straddleIdx = upperBoundTop(ideal);
-        const straddle = straddleIdx >= 0 && merged[straddleIdx].bottom > ideal ? merged[straddleIdx] : null;
-        let fallback = null;
-        if (straddle) {
-          const safe = Math.floor(straddle.top);
-          if (safe > pageTop + 1 && !cutsTextLine(safe) && !softCut(safe).hasShort) fallback = safe;
-        }
-        if (fallback === null) {
-          const startSpan = Math.max(0, straddleIdx >= 0 ? straddleIdx : merged.length - 1);
-          for (let offset = 0; offset < 128; offset++) {
-            const candidates = [];
-            const back = startSpan - offset;
-            const fwd = startSpan + offset;
-            if (back >= 0 && back < merged.length) candidates.push(Math.floor(merged[back].top), Math.ceil(merged[back].bottom));
-            if (offset > 0 && fwd < merged.length) candidates.push(Math.floor(merged[fwd].top), Math.ceil(merged[fwd].bottom));
-            if (softRaw.length) {
-              for (const span of softRaw) {
-                if (span.bottom < pageTop + minimum || span.top > ideal) continue;
-                candidates.push(Math.floor(span.top), Math.ceil(span.bottom));
-              }
-            }
-            let chosen = null;
-            for (const candidate of candidates) {
-              if (candidate <= pageTop + Math.max(1, minimum) || candidate > ideal) continue;
-              if (cutsTextLine(candidate)) continue;
-              if (softCut(candidate).hasShort) continue;
-              if (chosen === null || candidate > chosen) chosen = candidate;
-            }
-            if (chosen !== null) {
-              fallback = chosen;
-              break;
-            }
-          }
-        }
-        if (fallback !== null) end = fallback;
-      }
-      end = Math.min(sourceHeight, end, pageTop + idealHeight);
-      if (end < sourceHeight - 0.01 && cutsTextLine(end)) {
-        const idx = upperBoundTop(end);
-        const span = idx >= 0 ? merged[idx] : null;
-        const safeTop = span ? Math.floor(span.top) : Number.NaN;
-        if (Number.isFinite(safeTop) && safeTop > pageTop + 0.5 && safeTop <= pageTop + idealHeight) end = safeTop;
-      }
-      if (end - pageTop <= 1e-6) end = Math.min(sourceHeight, pageTop + idealHeight);
-      const leftover = sourceHeight - end;
-      if (end - pageTop > 1e-6 && leftover > 0 && leftover < idealHeight * 0.22 && remaining >= idealHeight * 1.08) {
-        const midpoint = pageTop + remaining / 2;
-        let balanced = null;
-        for (const candidate of sorted) {
-          if (candidate <= pageTop + idealHeight * 0.5 || candidate > pageTop + idealHeight || candidate >= sourceHeight - 8) continue;
-          if (cutsTextLine(candidate)) continue;
-          if (softCut(candidate).hasShort) continue;
-          if (Math.abs(candidate - midpoint) > idealHeight * 0.12) continue;
-          if (balanced === null || Math.abs(candidate - midpoint) < Math.abs(balanced - midpoint)) balanced = candidate;
-        }
-        if (balanced !== null) end = balanced;
-      }
-      end = Math.min(sourceHeight, end, pageTop + idealHeight);
-      const forced = end > pageTop && end < sourceHeight - 0.5 && (best === null && bestTallCard === null && end >= pageTop + height - 0.5 || softCut(end).cuts);
-      return { end, forced };
-    };
-    const slices = [];
-    const sliceForcedFlags = [];
-    let top = 0;
     const countCutSpans = (cut) => rawSpans.reduce((count, span) => count + (span.top < cut - 0.01 && span.bottom > cut + 0.01 ? 1 : 0), 0);
-    const rebalanceWithPrevious = (tailEnd) => {
-      const previous = slices[slices.length - 1];
-      if (!previous) return null;
-      const spanTotal = tailEnd - previous.top;
-      if (spanTotal > idealHeight * 2 || spanTotal <= idealHeight) return null;
-      const midpoint = previous.top + spanTotal / 2;
-      let bestCut = null;
-      let bestDist = Number.POSITIVE_INFINITY;
-      for (const candidate of sorted) {
-        if (candidate <= previous.top + 1 || candidate >= tailEnd - 1) continue;
-        if (candidate > previous.top + idealHeight || tailEnd - candidate > idealHeight) continue;
-        if (cutsTextLine(candidate) || softCut(candidate).hasShort) continue;
-        const dist = Math.abs(candidate - midpoint);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestCut = candidate;
-        }
-      }
-      if (bestCut === null) {
-        const center = Math.round(midpoint);
-        for (let delta = 0; delta <= 64 && bestCut === null; delta++) {
-          for (const c of [center - delta, center + delta]) {
-            if (c <= previous.top + 1 || c >= tailEnd - 1) continue;
-            if (c > previous.top + idealHeight || tailEnd - c > idealHeight) continue;
-            if (!cutsTextLine(c) && !softCut(c).hasShort) {
-              bestCut = c;
-              break;
-            }
-          }
-        }
-      }
-      if (bestCut === null) return null;
-      previous.height = bestCut - previous.top;
-      sliceForcedFlags[slices.length - 1] = softCut(bestCut).cuts;
-      return bestCut;
+    const cutsTextLine = createTextLineCutTester(merged);
+    const cfg = {
+      sourceHeight,
+      idealHeight,
+      limit,
+      sorted,
+      sortedSet: new Set(sorted),
+      tinySlice: Math.min(44, idealHeight * 0.08),
+      normalCap: 1 + normalOver,
+      maxCap: 1 + cardOver,
+      minFill,
+      softTops,
+      softBottomRounds,
+      check: () => {
+        var _a2;
+        if ((_a2 = options.shouldCancel) == null ? void 0 : _a2.call(options)) throw new Error("CANCELLED");
+      },
+      cutsTextLine,
+      softCutInfo: createSoftCutEvaluator(softRaw, softTops, idealHeight),
+      countCutSpans
     };
-    while (top < sourceHeight - 1e-3 && slices.length < limit) {
-      check();
-      const remaining = sourceHeight - top;
-      if (remaining <= idealHeight) {
-        const previous = slices[slices.length - 1];
-        const mergedHeight = previous ? sourceHeight - previous.top : Infinity;
-        if (previous && remaining < idealHeight * 0.22 && mergedHeight > idealHeight) {
-          const reb = rebalanceWithPrevious(sourceHeight);
-          if (reb !== null) {
-            sliceForcedFlags.push(false);
-            slices.push({ top: reb, height: sourceHeight - reb });
-            top = sourceHeight;
-            break;
-          }
-        }
-        if (previous && remaining < tinySlice && mergedHeight <= idealHeight) {
-          previous.height = mergedHeight;
-          sliceForcedFlags[slices.length - 1] = false;
-          top = sourceHeight;
-          break;
-        }
-        slices.push({ top, height: remaining });
-        sliceForcedFlags.push(false);
-        top = sourceHeight;
-        break;
-      }
-      const step = computeCoreEnd(top);
-      let end = step.end;
-      let forced = step.forced;
-      const finalSoft = softCut(end);
-      if (finalSoft.cuts && finalSoft.hasShort) {
-        let retreat = null;
-        for (const span of softRaw) {
-          if (span.top >= end - 0.5) break;
-          if (end < span.bottom - 0.5 && span.top > top + 0.5 && (span.atomic || span.bottom - span.top < idealHeight * SPLITTABLE_SOFT_SPAN_RATIO)) {
-            if (retreat === null || span.top > retreat) retreat = span.top;
-          }
-        }
-        if (retreat !== null && retreat > top + 1 && !cutsTextLine(retreat)) {
-          end = retreat;
-          forced = softCut(retreat).cuts;
-        }
-      }
-      end = Math.min(end, top + idealHeight, sourceHeight);
-      if (end - top <= 1e-6) end = Math.min(sourceHeight, top + idealHeight);
-      if (slices.length && end < sourceHeight - 0.5 && end - top < tinySlice) {
-        const previous = slices[slices.length - 1];
-        const mergedHeight = end - previous.top;
-        if (mergedHeight <= idealHeight && !cutsTextLine(end)) {
-          previous.height = mergedHeight;
-          sliceForcedFlags[slices.length - 1] = softCut(end).cuts;
-          top = end;
-          continue;
-        }
-      }
-      slices.push({ top, height: end - top });
-      sliceForcedFlags.push(forced);
-      top = end;
+    const run1 = runLayeredElasticPlan(cfg, false);
+    let chosen = chainToSlices(run1.chain, run1.complete, sourceHeight);
+    if (!run1.complete) {
+      const run2 = runLayeredElasticPlan(cfg, true);
+      const alt = chainToSlices(run2.chain, run2.complete, sourceHeight);
+      const end1 = chosen.slices.length ? chosen.slices[chosen.slices.length - 1].top + chosen.slices[chosen.slices.length - 1].height : 0;
+      const end2 = alt.slices.length ? alt.slices[alt.slices.length - 1].top + alt.slices[alt.slices.length - 1].height : 0;
+      if (end2 > end1 + 0.01) chosen = alt;
     }
+    const { slices, flags } = chosen;
     let linesCut = 0;
     const forcedCuts = [];
     for (let i = 0; i < slices.length; i++) {
       const cutY = slices[i].top + slices[i].height;
       linesCut += countCutSpans(cutY);
-      if (sliceForcedFlags[i] && cutY < sourceHeight - 0.5) forcedCuts.push({ sliceIndex: i, y: cutY });
+      if (flags[i] && cutY < sourceHeight - 0.5) forcedCuts.push({ sliceIndex: i, y: cutY });
     }
-    if (sourceHeight - top <= 0.01) top = sourceHeight;
-    return { slices, truncated: top < sourceHeight - 0.5, linesCut, forcedCuts };
+    const lastEnd = slices.length ? slices[slices.length - 1].top + slices[slices.length - 1].height : 0;
+    const truncated = sourceHeight - lastEnd > 0.5;
+    return { slices, truncated, linesCut, forcedCuts };
   }
   function rounded2(value) {
     return Math.round(value * 1e3) / 1e3;
@@ -4207,7 +4206,14 @@ ${JSON.stringify(items)}`;
       const rawName = (el.getAttribute("name") || el.getAttribute("id") || "").replace(/[^A-Za-z0-9_.:-]/g, "_");
       const name = /^[A-Za-z0-9_.:-]{1,128}$/.test(rawName) ? rawName : `field_${index}`;
       const label = cleanSingleLine(el.getAttribute("aria-label") || el.title || "", 200, "");
-      const base = __spreadValues({ name, rect: bbox }, label ? { label } : {});
+      const cs = view.getComputedStyle(el);
+      const parsedFs = parseFloat(cs.fontSize || "");
+      const fsOpt = Number.isFinite(parsedFs) && parsedFs >= 1 && parsedFs <= 512 ? { fontSize: Math.round(parsedFs * 10) / 10 } : {};
+      const parsedColor = androidColor(cs.color || "#111111") || "#111111";
+      const colorOpt = /^#[0-9a-fA-F]{6}$/.test(parsedColor) ? { color: parsedColor } : {};
+      const alignRaw = (cs.textAlign || "").toLowerCase();
+      const alignVal = alignRaw === "center" ? "center" : alignRaw === "right" || alignRaw === "end" ? "right" : "left";
+      const base = __spreadProps(__spreadValues(__spreadValues(__spreadValues({ name, rect: bbox }, label ? { label } : {}), fsOpt), colorOpt), { align: alignVal });
       if (el.tagName === "SELECT") {
         const sel = el;
         if (sel.multiple) {
@@ -6920,7 +6926,8 @@ ${JSON.stringify(items)}`;
       paragraphKeepSpans.push({ top: rows[0].top, bottom: rows[1].bottom });
       if (rows.length >= 3) paragraphKeepSpans.push({ top: rows[rows.length - 2].top, bottom: rows[rows.length - 1].bottom });
     }
-    const keepSpans = [...textLineSpans, ...paragraphKeepSpans];
+    const formData = collectLayoutFormFields(document2, __spreadProps(__spreadValues({}, options), { ignoreAriaHidden }));
+    const keepSpans = textLineSpans;
     const requestedEnvelopeStrategy = options.envelopeStrategy === "viewport-sequence" ? "viewport-sequence" : "document";
     const envelopeStrategy = "document";
     if (requestedEnvelopeStrategy !== envelopeStrategy) {
@@ -6940,7 +6947,11 @@ ${JSON.stringify(items)}`;
     const plannedSourceHeight = Math.min(height, hCap);
     const sliceIdealHeight = Math.max(1, Math.floor((idealHeight - 0.01) * 1e3) / 1e3);
     const plan = planStructuredSlices(plannedSourceHeight, sliceIdealHeight, boundaryHints.filter((b) => b > 0 && b < plannedSourceHeight), pCap, keepSpans, __spreadProps(__spreadValues({}, options.shouldCancel ? { shouldCancel: options.shouldCancel } : {}), {
-      softSpans: cardKeepSpans.filter((span) => span.top < plannedSourceHeight)
+      softSpans: [
+        ...cardKeepSpans.filter((span) => span.top < plannedSourceHeight),
+        ...paragraphKeepSpans.filter((span) => span.top < plannedSourceHeight && span.bottom - span.top <= sliceIdealHeight * 1.5).map((span) => __spreadProps(__spreadValues({}, span), { atomic: true })),
+        ...formData.items.map((item) => ({ top: Math.max(0, Math.min(plannedSourceHeight, item.docY)), bottom: Math.max(0, Math.min(plannedSourceHeight, item.docY + item.heightCss)), atomic: true })).filter((span) => span.bottom - span.top >= 6)
+      ]
     }));
     if (!plan.slices.length) throw new Error("EMPTY_PAGE");
     const lastSlice = plan.slices[plan.slices.length - 1];
@@ -7007,7 +7018,7 @@ ${JSON.stringify(items)}`;
         severity: "warn",
         category: "F4",
         sliceIndex: cut.sliceIndex,
-        reason: `Forced structured slice cut at document y=${rounded2(cut.y)}px within idealHeight limit (no clean non-protected boundary inside page height; uniform scale preserved without bottom clipping)`
+        reason: `Forced structured slice cut at document y=${rounded2(cut.y)}px (protected span unavoidable within elastic page limit; native uniform min-scale fit preserves aspect ratio)`
       });
     }
     for (const item of collectedLinks.skippedItems) {
@@ -7047,7 +7058,6 @@ ${JSON.stringify(items)}`;
     if (collectedLinks.truncated || linkLayout.truncated) {
       pushLoss({ code: "PAGE_BUDGET_REACHED", count: 1, bbox: null, mechanism: "M12", reason: "Link/destination budget or cross-slice link layout limit reached" });
     }
-    const formData = collectLayoutFormFields(document2, __spreadProps(__spreadValues({}, options), { ignoreAriaHidden }));
     for (const item of formData.unsupported) {
       pushLoss({ code: "UNSUPPORTED_INTERACTION", count: 1, bbox: item.bbox, mechanism: "M3", severity: "warn", category: "F5", reason: item.reason });
     }
@@ -7121,7 +7131,7 @@ ${JSON.stringify(items)}`;
       const namesInSlice = /* @__PURE__ */ new Set();
       for (let itemIdx = 0; itemIdx < formData.items.length; itemIdx++) {
         const item = formData.items[itemIdx];
-        if (ownerSliceIndex(item.docY) !== index) continue;
+        if (ownerSliceIndex(item.docY + item.heightCss / 2) !== index) continue;
         const rawX = item.field.rect.x;
         const rawW = item.field.rect.width;
         const ix0 = Math.max(0, rawX);
@@ -9004,6 +9014,7 @@ ${JSON.stringify(l.fragments)}`;
 
   // src/main.ts
   var SCRIPT_VERSION = "0.4.0-rc.1";
+  var MODE_PROMPT_OPT_OUT_KEY = "modePromptOptOut";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
   var IMAGE_CONCURRENCY = 4;
@@ -9086,6 +9097,163 @@ ${JSON.stringify(l.fragments)}`;
       }
     }
     return shown;
+  }
+  function modePromptOptOutEnabled() {
+    return readValue(MODE_PROMPT_OPT_OUT_KEY, false) === true;
+  }
+  function limitationBannerMessage(assessment) {
+    return [
+      "\u4F60\u5DF2\u9009\u62E9\u8BED\u4E49\u6A21\u5F0F\uFF08\u542B\u5DF2\u8BB0\u4F4F\u7684\u9009\u62E9\uFF09\u3002\u672C\u9875\u547D\u4E2D\u9700\u8981\u89C6\u89C9\u4FDD\u771F\u6216\u53D7\u4FE1\u4EFB\u6805\u683C\u9762\u7684\u7279\u5F81\uFF0C\u8BED\u4E49\u6A21\u5F0F\u7684\u9650\u5236\u5982\u4E0B\uFF1A",
+      ...assessment.features.map((f) => `- ${assessment.reasons[f] || f}`),
+      "\u8BED\u4E49\u6A21\u5F0F\u53EA\u627F\u8BFA\u6587\u672C\u53EF\u641C\u3001\u94FE\u63A5\u53EF\u70B9\u3001\u6392\u7248\u51E0\u4F55\u4E0E losses \u8D26\u672C\uFF0C\u4E0D\u627F\u8BFA\u4E0E\u539F\u7F51\u9875\u50CF\u7D20\u4E00\u81F4\uFF1B\u4E0D\u53EF\u5F97\u533A\u57DF\u5199\u5165 losses \u8D26\u672C\u3002"
+    ].join("\n");
+  }
+  function presentLimitationsBanner(assessment, doc) {
+    var _a;
+    const d = doc || (typeof document !== "undefined" ? document : null);
+    if (!d || !d.documentElement) return false;
+    try {
+      const prior = d.getElementById("pdf-blitzkrieg-limitations");
+      if (prior && prior.parentNode) prior.parentNode.removeChild(prior);
+      const panel = d.createElement("div");
+      panel.id = "pdf-blitzkrieg-limitations";
+      panel.setAttribute("role", "status");
+      panel.setAttribute("data-blitzkrieg-limitations", "1");
+      panel.style.cssText = "position:fixed;left:12px;bottom:64px;max-width:min(90vw,520px);max-height:35vh;overflow:auto;z-index:2147483646;background:#17243b;color:#fff;padding:12px 14px;border-radius:10px;font:13px/1.5 system-ui;white-space:pre-wrap";
+      panel.textContent = limitationBannerMessage(assessment);
+      d.documentElement.appendChild(panel);
+      const timer = setTimeout(() => {
+        try {
+          panel.remove();
+        } catch (e) {
+        }
+      }, 12e3);
+      (_a = timer.unref) == null ? void 0 : _a.call(timer);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  function makeDialogNode(doc, tag, css, text) {
+    const node = doc.createElement(tag);
+    node.style.cssText = css;
+    if (text !== void 0) node.textContent = text;
+    return node;
+  }
+  function openModeChoiceModal(assessment, currentMode, doc) {
+    if (!doc || !doc.documentElement || typeof doc.createElement !== "function") {
+      throw new Error("MODE_PROMPT_REQUIRED");
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const overlay = makeDialogNode(
+        doc,
+        "div",
+        "position:fixed;inset:0;z-index:2147483647;background:rgba(8,15,28,0.62);display:flex;align-items:center;justify-content:center;padding:16px"
+      );
+      overlay.id = "pdf-blitzkrieg-mode-dialog";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("data-pdf-blitzkrieg-own-ui", "1");
+      const panel = makeDialogNode(
+        doc,
+        "div",
+        "max-width:min(94vw,520px);max-height:86vh;overflow:auto;background:#0f172a;color:#eef4ff;border-radius:14px;padding:18px 18px 14px;font:14px/1.55 system-ui,sans-serif;box-shadow:0 18px 50px rgba(0,0,0,0.45)"
+      );
+      const title = makeDialogNode(doc, "div", "font-size:18px;font-weight:700;margin-bottom:6px", "\u9009\u62E9 PDF \u751F\u6210\u6A21\u5F0F");
+      const intro = makeDialogNode(
+        doc,
+        "div",
+        "color:#cbd5e1;margin-bottom:10px",
+        assessment.risky ? `\u672C\u9875\u68C0\u6D4B\u5230 ${assessment.features.length} \u7C7B\u9700\u89C6\u89C9\u4FDD\u771F\u7684\u5185\u5BB9\u7279\u5F81\uFF08${assessment.features.join("\u3001")}\uFF09\u3002\u8BF7\u9009\u62E9\u6A21\u5F0F\uFF1A` : "\u8BF7\u9009\u62E9\u672C\u6B21\u751F\u6210\u4F7F\u7528\u7684\u6A21\u5F0F\uFF1A"
+      );
+      panel.appendChild(title);
+      panel.appendChild(intro);
+      const initialValue = currentMode === "article" ? "article" : currentMode === "visual-complete" ? "visual-complete" : "semantic";
+      const options = [
+        { value: "semantic", title: "\u8BED\u4E49\u6A21\u5F0F\uFF08\u63A8\u8350\uFF0C\u7EAF\u6CB9\u7334\u53EF\u7528\uFF09", desc: "\u6587\u672C\u53EF\u9009\u53EF\u641C\u3001\u94FE\u63A5\u53EF\u70B9\u3001\u6709\u4E66\u7B7E\u4E0E\u90E8\u5206\u8868\u5355\u57DF\u3001\u4F53\u79EF\u5C0F\uFF1B\u4E0D\u627F\u8BFA\u50CF\u7D20\u4E00\u81F4\u3002" },
+        { value: "visual-complete", title: "\u89C6\u89C9\u5B8C\u5907\u6A21\u5F0F\uFF08\u9700\u53D7\u4FE1\u4EFB\u622A\u56FE\u9762\uFF09", desc: "\u50CF\u7D20\u539F\u6837+\u6587\u5B57\u5C42\uFF0C\u4F46\u9700\u8981\u6269\u5C55\u622A\u56FE\u6216 CDP \u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\uFF1B\u7EAF\u6CB9\u7334\u4E0D\u53EF\u7528\u3002" },
+        { value: "article", title: "\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", desc: "\u91CD\u6392\u4E3A\u6807\u9898/\u6BB5\u843D/\u8868\u683C\uFF0C\u4E0D\u4FDD\u7559\u539F\u7F51\u9875\u5E03\u5C40\u3002" }
+      ];
+      const radioInputs = [];
+      for (const opt of options) {
+        const row = makeDialogNode(doc, "label", "display:flex;gap:10px;align-items:flex-start;padding:8px;border:1px solid #334155;border-radius:8px;margin-bottom:7px;cursor:pointer");
+        const radio = doc.createElement("input");
+        radio.type = "radio";
+        radio.name = "pdfb-mode-choice-radio";
+        radio.value = opt.value;
+        radio.checked = opt.value === initialValue;
+        radio.style.marginTop = "4px";
+        radioInputs.push(radio);
+        const textWrap = makeDialogNode(doc, "div", "");
+        textWrap.appendChild(makeDialogNode(doc, "div", "font-weight:700", opt.title));
+        textWrap.appendChild(makeDialogNode(doc, "div", "font-size:12px;color:#cbd5e1", opt.desc));
+        row.appendChild(radio);
+        row.appendChild(textWrap);
+        panel.appendChild(row);
+      }
+      const limitBox = makeDialogNode(
+        doc,
+        "div",
+        "background:#172554;color:#dbeafe;border-radius:8px;padding:8px 10px;font-size:12px;margin:6px 0 10px",
+        `\u8BED\u4E49\u6A21\u5F0F\u9650\u5236\u8BF4\u660E\uFF08\u9009\u62E9\u8BED\u4E49\u6A21\u5F0F\u5373\u8868\u793A\u5DF2\u77E5\u6089\uFF09\uFF1A${assessment.features.length ? assessment.features.map((f) => assessment.reasons[f] || f).join("\uFF1B") + "\u3002" : ""}\u4E0D\u627F\u8BFA\u4E0E\u539F\u7F51\u9875\u50CF\u7D20\u4E00\u81F4\uFF0C\u590D\u6742\u5C40\u90E8\u6309 losses \u8D26\u672C\u663E\u5F0F\u964D\u7EA7\u8BB0\u5F55\u3002`
+      );
+      limitBox.id = "pdf-blitzkrieg-modal-limitations";
+      panel.appendChild(limitBox);
+      const optOutLabel = makeDialogNode(doc, "label", "display:flex;align-items:center;gap:8px;margin:8px 0 14px;cursor:pointer;font-weight:600");
+      const checkbox = doc.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = "pdf-blitzkrieg-mode-optout";
+      checkbox.setAttribute("data-role", "mode-opt-out");
+      optOutLabel.appendChild(checkbox);
+      optOutLabel.appendChild(makeDialogNode(doc, "span", "", "\u4E0B\u6B21\u4E0D\u518D\u5F39\u51FA\uFF08\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u4F5C\u4E3A\u9ED8\u8BA4\u6A21\u5F0F\uFF09"));
+      panel.appendChild(optOutLabel);
+      const btnRow = makeDialogNode(doc, "div", "display:flex;justify-content:flex-end;gap:10px");
+      const cancelBtn = makeDialogNode(doc, "button", "padding:8px 14px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer", "\u53D6\u6D88");
+      cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-role", "mode-cancel");
+      const okBtn = makeDialogNode(doc, "button", "padding:8px 18px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-weight:700;cursor:pointer", "\u786E\u5B9A");
+      okBtn.type = "button";
+      okBtn.setAttribute("data-role", "mode-confirm");
+      btnRow.appendChild(cancelBtn);
+      btnRow.appendChild(okBtn);
+      panel.appendChild(btnRow);
+      overlay.appendChild(panel);
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        try {
+          doc.removeEventListener("keydown", onKey, true);
+        } catch (e) {
+        }
+        try {
+          overlay.remove();
+        } catch (e) {
+          if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        }
+        resolve(value);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          finish(null);
+        }
+      };
+      cancelBtn.addEventListener("click", () => finish(null));
+      okBtn.addEventListener("click", () => {
+        const chosen = radioInputs.find((r) => r.checked);
+        const mode = (chosen == null ? void 0 : chosen.value) === "article" || (chosen == null ? void 0 : chosen.value) === "visual-complete" ? chosen.value : "semantic";
+        finish({ mode, optOut: checkbox.checked, limitationsPresented: mode === "semantic" });
+      });
+      doc.addEventListener("keydown", onKey, true);
+      doc.documentElement.appendChild(overlay);
+    });
+  }
+  async function defaultInteractiveModeChoice(assessment, currentMode) {
+    if (typeof document !== "undefined" && document && document.documentElement) {
+      return openModeChoiceModal(assessment, currentMode, document);
+    }
+    return defaultPromptModeChoice(assessment, currentMode);
   }
   function enforceFinalRequestBudget(extracted, maxBytes = FINAL_REQUEST_SAFE_BYTES) {
     const encoder = new TextEncoder();
@@ -9269,7 +9437,13 @@ ${JSON.stringify(l.fragments)}`;
       });
       GM_registerMenuCommand("\u6B63\u6587\u91CD\u6392\uFF08\u6587\u7AE0\u6A21\u5F0F\uFF09", () => {
         writeValue("layoutMode", "article");
-        alert("\u5DF2\u9009\u62E9\u6B63\u6587\u91CD\u6392\uFF1A\u9002\u5408\u6587\u7AE0\u9605\u8BFB\uFF0C\u91CD\u6392\u4E3A\u6807\u9898/\u6BB5\u843D/\u8868\u683C\uFF0C\u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40");
+        alert("\u5DF2\u9009\u62E9\u6B63\u6587\u91CD\u6392\uFF1A\u9002\u5408\u6587\u7AE0\u9605\u8BFB\uFF0C\u91CD\u6392\u4E3A\u6807\u9898/\u6BB5\u843D/\u8868\u683C\uFF0C\u4E0D\u4FDD\u7559\u7F51\u9875\u539F\u7248\u5E03\u5C40\u3002\u82E5\u5DF2\u5F00\u542F\u201C\u4E0B\u6B21\u4E0D\u518D\u5F39\u51FA\u201D\uFF0C\u540E\u7EED\u5C06\u76F4\u63A5\u4F7F\u7528\u6B64\u6A21\u5F0F\u3002");
+      });
+      GM_registerMenuCommand("\u6A21\u5F0F\u95EE\u5377\uFF1A\u5F00\u5173\u201C\u4E0B\u6B21\u4E0D\u518D\u5F39\u51FA\u201D\uFF08\u70B9\u51FB\u5207\u6362\uFF09", () => {
+        const next = !modePromptOptOutEnabled();
+        writeValue(MODE_PROMPT_OPT_OUT_KEY, next);
+        const modeLabel = layoutMode() === "article" ? "\u6B63\u6587\u91CD\u6392" : layoutMode() === "visual-complete" ? "\u89C6\u89C9\u5B8C\u5907\u6A21\u5F0F" : "\u8BED\u4E49\u6A21\u5F0F";
+        alert(next ? `\u5DF2\u5F00\u542F\u201C\u4E0B\u6B21\u4E0D\u518D\u5F39\u51FA\u201D\uFF1A\u540E\u7EED\u751F\u6210\u4E0D\u518D\u5F39\u51FA\u6A21\u5F0F\u95EE\u5377\uFF0C\u76F4\u63A5\u4F7F\u7528\u5F53\u524D\u9ED8\u8BA4\u6A21\u5F0F\u300C${modeLabel}\u300D\uFF08\u9009\u8BED\u4E49\u6A21\u5F0F\u9047\u98CE\u9669\u9875\u4EC5\u5728\u9875\u9762\u89D2\u843D\u663E\u793A\u975E\u963B\u585E\u9650\u5236\u63D0\u793A\uFF0C\u4E0D\u5F39\u7A97\uFF09\u3002\u5982\u9700\u6062\u590D\u95EE\u5377\uFF0C\u518D\u6B21\u70B9\u51FB\u672C\u83DC\u5355\u5373\u53EF\u3002` : "\u5DF2\u6062\u590D\u6BCF\u6B21\u751F\u6210\u5F39\u51FA\u6A21\u5F0F\u9009\u62E9\u95EE\u5377\uFF08\u5F39\u7A97\u5185\u53EF\u91CD\u65B0\u52FE\u9009\u201C\u4E0B\u6B21\u4E0D\u518D\u5F39\u51FA\u201D\uFF09\u3002");
       });
       GM_registerMenuCommand("\u5305\u7EDC\u7B56\u7565\uFF08document \u9ED8\u8BA4\uFF0Fviewport-sequence\uFF09", () => {
         const ans = prompt("\u9009\u62E9\u5305\u7EDC\u7B56\u7565\uFF1A\n1 = document\uFF08\u9ED8\u8BA4\u7A33\u5065\uFF1A\u6EDA\u52A8\u61D2\u52A0\u8F7D\u56DE\u9876\u3001fixed \u53EA\u7559\u4E00\u4EFD\u3001H_cap=20000px \u6216 200 \u9875\uFF09\n2 = viewport-sequence\uFF08\u9010\u5C4F\u89C6\u53E3\u7B56\u7565\uFF0C\u56FA\u5B9A\u5C42\u6309\u5C4F\u5448\u73B0\uFF09", readValue("envelopeStrategy", "document") === "viewport-sequence" ? "2" : "1");
@@ -9364,7 +9538,7 @@ ${JSON.stringify(l.fragments)}`;
       this.authToken = "";
       this.postAttempted = false;
       this.cancelController = null;
-      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
+      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q, _r;
       this.transport = {
         findBridge: (_b = (_a = deps.transport) == null ? void 0 : _a.findBridge) != null ? _b : findBridge,
         jsonRequest: (_d = (_c = deps.transport) == null ? void 0 : _c.jsonRequest) != null ? _d : jsonRequest
@@ -9381,9 +9555,10 @@ ${JSON.stringify(l.fragments)}`;
       this.detectRisksFn = (_n = deps.detectRisks) != null ? _n : detectCaptureRisks;
       this.chooseModeFn = deps.chooseMode;
       this.notifyLimitationsFn = (_o = deps.notifyLimitations) != null ? _o : ((a) => defaultNotifyLimitations(a, document));
-      this.captureTrustedRasterFn = (_p = deps.captureTrustedRaster) != null ? _p : captureVisualCompleteDocument;
+      this.presentLimitationsBannerFn = (_p = deps.presentLimitationsBanner) != null ? _p : ((a) => presentLimitationsBanner(a, document));
+      this.captureTrustedRasterFn = (_q = deps.captureTrustedRaster) != null ? _q : captureVisualCompleteDocument;
       this.trustedRasterProvider = deps.trustedRasterProvider;
-      this.rasterImageFormat = (_q = deps.rasterImageFormat) != null ? _q : "png";
+      this.rasterImageFormat = (_r = deps.rasterImageFormat) != null ? _r : "png";
       this.allowArticleFallbackOnError = deps.allowArticleFallbackOnError === true;
       this.benchmarkExplicitChoice = deps.benchmarkExplicitChoice === true;
       this.explicitModeChoice = deps.explicitModeChoice;
@@ -9526,20 +9701,22 @@ ${JSON.stringify(l.fragments)}`;
               decisionLimitations = Boolean(resolved.limitationsPresented);
               promptShown = true;
               choiceSource = "benchmark-explicit";
+            } else if (modePromptOptOutEnabled()) {
+              const current = layoutMode();
+              chosenMode = current === "article" ? "article" : current === "visual-complete" ? "visual-complete" : "semantic";
+              promptShown = false;
+              choiceSource = "saved-preference";
             } else if (assessment.risky) {
-              let decision = null;
-              if (this.chooseModeFn) {
-                decision = await this.chooseModeFn(assessment, layoutMode());
-                promptShown = true;
-                choiceSource = this.benchmarkExplicitChoice ? "benchmark-explicit" : "user";
-              } else {
-                decision = defaultPromptModeChoice(assessment, layoutMode());
-                promptShown = true;
-                choiceSource = "user";
-              }
+              const decision = this.chooseModeFn ? await this.chooseModeFn(assessment, layoutMode()) : await defaultInteractiveModeChoice(assessment, layoutMode());
               if (!decision) throw new Error("CANCELLED");
               chosenMode = decision.mode;
               decisionLimitations = Boolean(decision.limitationsPresented);
+              promptShown = true;
+              choiceSource = this.benchmarkExplicitChoice ? "benchmark-explicit" : "user";
+              if (decision.optOut === true) {
+                writeValue("layoutMode", chosenMode === "article" ? "article" : chosenMode === "visual-complete" ? "visual-complete" : "structured");
+                writeValue(MODE_PROMPT_OPT_OUT_KEY, true);
+              }
             } else {
               const current = layoutMode();
               chosenMode = current === "article" ? "article" : current === "visual-complete" ? "visual-complete" : "semantic";
@@ -9547,7 +9724,7 @@ ${JSON.stringify(l.fragments)}`;
             }
             let limitationsPresented = false;
             if (assessment.risky && chosenMode === "semantic") {
-              limitationsPresented = decisionLimitations || this.notifyLimitationsFn(assessment);
+              limitationsPresented = choiceSource === "saved-preference" ? this.presentLimitationsBannerFn(assessment) : decisionLimitations || this.notifyLimitationsFn(assessment);
               if (!limitationsPresented) throw new Error("MODE_LIMITATIONS_NOT_SHOWN");
             }
             activeRiskRecord = buildModeRiskRecord(assessment, chosenMode, promptShown, choiceSource, limitationsPresented);
@@ -9633,7 +9810,7 @@ ${JSON.stringify(l.fragments)}`;
                   mechanism: "M1",
                   severity: "warn",
                   category: "F1",
-                  reason: `User explicitly chose semantic mode after semantic-mode limitations were presented for: ${assessment.features.join(", ")}`
+                  reason: choiceSource === "saved-preference" ? `User selected semantic mode via saved preference ("next time do not ask"); non-modal limitations banner presented for: ${assessment.features.join(", ")}` : `User explicitly chose semantic mode after semantic-mode limitations were presented for: ${assessment.features.join(", ")}`
                 });
               }
               return attachPrint(structured);
