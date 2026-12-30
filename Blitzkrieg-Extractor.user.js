@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.4.0-rc.1
+// @version      0.4.0-rc.5
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @noframes
@@ -1665,11 +1665,15 @@
       (root.scrollWidth || 0) * layoutScale(root).x,
       (body.scrollWidth || 0) * layoutScale(body).x
     );
-    for (const element of findExpandableScrollContainers(document2)) {
+    const shells = /* @__PURE__ */ new Set([
+      ...findExpandableScrollContainers(document2),
+      ...Array.from(document2.querySelectorAll(`[${EXPAND_ATTR}="pin"]`))
+    ]);
+    for (const element of shells) {
       const box = element.getBoundingClientRect();
       const scale = layoutScale(element).x;
       const extent = ((element.clientLeft || 0) + (element.scrollWidth || 0)) * scale;
-      width = Math.max(width, box.left + extent);
+      width = Math.max(width, box.left + extent, box.left + box.width);
     }
     return Math.ceil(width);
   }
@@ -1677,8 +1681,8 @@
   var EXPAND_STYLE_ID = "pdf-blitzkrieg-expand-style";
   var EXPAND_WIDTH_VAR = "--pdf-blitzkrieg-expand-width";
   var EXPAND_CSS = [
-    `[${EXPAND_ATTR}="pin"]{height:auto!important;max-height:none!important;overflow-x:clip!important;overflow-y:visible!important;width:var(${EXPAND_WIDTH_VAR})!important}`,
-    `html[${EXPAND_ATTR}="root"],body[${EXPAND_ATTR}="root"]{height:auto!important;max-height:none!important;overflow-x:clip!important;overflow-y:visible!important}`
+    `[${EXPAND_ATTR}="pin"]{height:auto!important;max-height:none!important;overflow-x:visible!important;overflow-y:visible!important;width:var(${EXPAND_WIDTH_VAR})!important}`,
+    `html[${EXPAND_ATTR}="root"],body[${EXPAND_ATTR}="root"]{height:auto!important;max-height:none!important;overflow-x:visible!important;overflow-y:visible!important}`
   ].join("\n");
   function isFixedPositioned(view, element) {
     const root = view.document.documentElement;
@@ -1740,9 +1744,13 @@
       const box = element.getBoundingClientRect();
       const style = view.getComputedStyle(element);
       const px = (value) => Number.parseFloat(value) || 0;
-      if (style.boxSizing === "border-box") return box.width;
       const scale = layoutScale(element).x;
-      return Math.max(1, box.width - (px(style.paddingLeft) + px(style.paddingRight) + px(style.borderLeftWidth) + px(style.borderRightWidth)) * scale);
+      const borderPx = px(style.borderLeftWidth) + px(style.borderRightWidth);
+      const padPx = px(style.paddingLeft) + px(style.paddingRight);
+      const fullScrollVisualWidth = ((element.clientLeft || 0) + (element.scrollWidth || 0)) * scale;
+      const targetVisualWidth = Math.max(box.width, fullScrollVisualWidth);
+      if (style.boxSizing === "border-box") return Math.max(1, targetVisualWidth);
+      return Math.max(1, targetVisualWidth - (padPx + borderPx) * scale);
     };
     const styleElement = document2.createElement("style");
     styleElement.id = EXPAND_STYLE_ID;
@@ -9013,7 +9021,7 @@ ${JSON.stringify(l.fragments)}`;
   }
 
   // src/main.ts
-  var SCRIPT_VERSION = "0.4.0-rc.1";
+  var SCRIPT_VERSION = "0.4.0-rc.5";
   var MODE_PROMPT_OPT_OUT_KEY = "modePromptOptOut";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
@@ -10146,7 +10154,7 @@ ${JSON.stringify(l.fragments)}`;
         case "TRUSTED_SURFACE_UNAVAILABLE":
           return "\u5F53\u524D\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u6805\u683C\u622A\u56FE\u9762\uFF0C\u4E0D\u80FD\u627F\u8BFA U_ref \u89C6\u89C9\u539F\u6837\uFF1A\u8BF7\u5728\u6269\u5C55/\u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\u4F7F\u7528\uFF0C\u6216\u663E\u5F0F\u6539\u9009\u8BED\u4E49\u6A21\u5F0F";
         case "UNSUPPORTED_CONTRACT_VERSION":
-          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.1 \u53CA\u4EE5\u4E0A";
+          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.5 \u53CA\u4EE5\u4E0A";
         default:
           return `\u751F\u6210\u5931\u8D25\uFF1A${code.slice(0, 90)}`;
       }
