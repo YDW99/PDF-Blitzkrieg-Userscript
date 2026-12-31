@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.4.0-rc.5
+// @version      0.4.0-rc.6
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @noframes
@@ -4480,11 +4480,11 @@ ${JSON.stringify(items)}`;
     }
     return output;
   }
-  function decoration(element, style, rect, view) {
+  function decoration(element, style, rect, view, includeFill = true) {
     const x = rect.left + view.scrollX;
     const y = rect.top + view.scrollY;
     const base = { x: rounded2(x), y: rounded2(y), width: rounded2(rect.width), height: rounded2(rect.height) };
-    const fill = androidColor(style.backgroundColor);
+    const fill = includeFill ? androidColor(style.backgroundColor) : null;
     const radius = Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0);
     const widths = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].map((value) => Math.max(0, Number.parseFloat(value) || 0));
     const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor].map(androidColor);
@@ -4516,6 +4516,334 @@ ${JSON.stringify(items)}`;
     });
     return output;
   }
+  function parseCssColorRgba(raw) {
+    const value = raw.trim();
+    if (!value) return null;
+    if (/^transparent$/i.test(value)) return { r: 0, g: 0, b: 0, a: 0 };
+    const hex = /^#([0-9a-f]{3,8})$/i.exec(value);
+    if (hex) {
+      const h = hex[1];
+      if (h.length === 3 || h.length === 4) {
+        return {
+          r: Number.parseInt(h[0] + h[0], 16),
+          g: Number.parseInt(h[1] + h[1], 16),
+          b: Number.parseInt(h[2] + h[2], 16),
+          a: h.length === 4 ? Number.parseInt(h[3] + h[3], 16) / 255 : 1
+        };
+      }
+      if (h.length === 6 || h.length === 8) {
+        return {
+          r: Number.parseInt(h.slice(0, 2), 16),
+          g: Number.parseInt(h.slice(2, 4), 16),
+          b: Number.parseInt(h.slice(4, 6), 16),
+          a: h.length === 8 ? Number.parseInt(h.slice(6, 8), 16) / 255 : 1
+        };
+      }
+      return null;
+    }
+    const rgb = /^rgba?\(\s*([^)]*)\)$/i.exec(value);
+    if (rgb) {
+      const parts = rgb[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length < 3) return null;
+      const channel = (part) => {
+        const number = Number.parseFloat(part);
+        if (!Number.isFinite(number)) return null;
+        return Math.max(0, Math.min(255, part.endsWith("%") ? number * 255 / 100 : number));
+      };
+      const channels = parts.slice(0, 3).map(channel);
+      if (channels.some((channel2) => channel2 === null)) return null;
+      let a = 1;
+      if (parts.length >= 4) {
+        const parsed = Number.parseFloat(parts[3]);
+        if (!Number.isFinite(parsed)) return null;
+        a = Math.max(0, Math.min(1, parts[3].endsWith("%") ? parsed / 100 : parsed));
+      }
+      return { r: channels[0], g: channels[1], b: channels[2], a };
+    }
+    const android = androidColor(value);
+    if (!android) return null;
+    if (android.length === 7) {
+      return {
+        r: Number.parseInt(android.slice(1, 3), 16),
+        g: Number.parseInt(android.slice(3, 5), 16),
+        b: Number.parseInt(android.slice(5, 7), 16),
+        a: 1
+      };
+    }
+    if (android.length === 9) {
+      return {
+        r: Number.parseInt(android.slice(3, 5), 16),
+        g: Number.parseInt(android.slice(5, 7), 16),
+        b: Number.parseInt(android.slice(7, 9), 16),
+        a: Number.parseInt(android.slice(1, 3), 16) / 255
+      };
+    }
+    return null;
+  }
+  function gradientColorHex(color) {
+    const channel = (value) => Math.max(0, Math.min(255, Math.round(value))).toString(16).padStart(2, "0");
+    const alphaByte = Math.round(Math.max(0, Math.min(1, color.a)) * 255);
+    if (alphaByte <= 0) return "#00000000";
+    if (alphaByte >= 255) return `#${channel(color.r)}${channel(color.g)}${channel(color.b)}`.toUpperCase();
+    return `#${channel(alphaByte)}${channel(color.r)}${channel(color.g)}${channel(color.b)}`.toUpperCase();
+  }
+  function splitCssSpaceTokens(value) {
+    const tokens = [];
+    let depth = 0;
+    let start = -1;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      if (depth === 0 && /\s/.test(ch)) {
+        if (start >= 0) {
+          tokens.push(value.slice(start, i));
+          start = -1;
+        }
+      } else if (start < 0) start = i;
+    }
+    if (start >= 0) tokens.push(value.slice(start));
+    return tokens;
+  }
+  function gradientStopPosition(token2, lineLength) {
+    const t = token2.trim();
+    if (!t) return null;
+    if (t === "0") return 0;
+    let match = /^calc\(\s*([+-]?[\d.]+)%\s*([+-])\s*([\d.]+)px\s*\)$/i.exec(t);
+    if (match) return lineLength * Number.parseFloat(match[1]) / 100 + (match[2] === "-" ? -1 : 1) * Number.parseFloat(match[3]);
+    match = /^([+-]?[\d.]+)%$/.exec(t);
+    if (match) return lineLength * Number.parseFloat(match[1]) / 100;
+    match = /^([+-]?[\d.]+)px$/i.exec(t);
+    if (match) return Number.parseFloat(match[1]);
+    return null;
+  }
+  function parseLinearGradientDirection(token2, boxWidth, boxHeight) {
+    const t = token2.trim().toLowerCase();
+    if (t.startsWith("to ")) {
+      const sides = t.slice(3).split(/\s+/).filter(Boolean);
+      if (sides.length === 0 || sides.length > 2) return null;
+      const set = new Set(sides);
+      if (set.size !== sides.length) return null;
+      if (sides.some((side) => !["top", "bottom", "left", "right"].includes(side))) return null;
+      if (sides.length === 1) {
+        if (set.has("top")) return 0;
+        if (set.has("right")) return 90;
+        if (set.has("bottom")) return 180;
+        return 270;
+      }
+      const vertical = set.has("top") ? "top" : set.has("bottom") ? "bottom" : null;
+      const horizontal = set.has("left") ? "left" : set.has("right") ? "right" : null;
+      if (!vertical || !horizontal) return null;
+      const width = Math.max(1e-6, boxWidth), height = Math.max(1e-6, boxHeight);
+      const corner = Math.atan2(width, height) * 180 / Math.PI;
+      if (vertical === "top" && horizontal === "right") return corner;
+      if (vertical === "bottom" && horizontal === "right") return 180 - corner;
+      if (vertical === "bottom" && horizontal === "left") return 180 + corner;
+      return 360 - corner;
+    }
+    const angle = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/.exec(t);
+    if (!angle) return null;
+    const number = Number.parseFloat(angle[1]);
+    let deg = number;
+    if (angle[2] === "rad") deg = number * 180 / Math.PI;
+    else if (angle[2] === "grad") deg = number * 0.9;
+    else if (angle[2] === "turn") deg = number * 360;
+    return (deg % 360 + 360) % 360;
+  }
+  function parseGradientStopPart(part, lineLength) {
+    const tokens = splitCssSpaceTokens(part.trim());
+    if (!tokens.length) return null;
+    const color = parseCssColorRgba(tokens[0]);
+    if (!color) return null;
+    const positions = [];
+    for (const token2 of tokens.slice(1)) {
+      const pos = gradientStopPosition(token2, lineLength);
+      if (pos === null || !Number.isFinite(pos)) return null;
+      positions.push(pos);
+    }
+    if (positions.length > 2) return null;
+    if (!positions.length) return [{ pos: null, color }];
+    return positions.map((pos) => ({ pos, color }));
+  }
+  function parsePureLinearGradient(backgroundImage, boxWidth, boxHeight) {
+    var _a, _b, _c;
+    const raw = (backgroundImage || "").trim();
+    if (!raw || raw === "none") return null;
+    const layers = splitTopLevelCss(raw, ",");
+    if (layers.length !== 1) return null;
+    const layer = layers[0].trim();
+    if (!/^linear-gradient\(/i.test(layer)) return null;
+    if (/\sin\s+[a-z0-9-]+/i.test(layer)) return null;
+    let depth = 0;
+    let closeAt = -1;
+    for (let i = 0; i < layer.length; i++) {
+      if (layer[i] === "(") depth++;
+      else if (layer[i] === ")") {
+        depth--;
+        if (depth === 0) {
+          closeAt = i;
+          break;
+        }
+      }
+      if (depth < 0) return null;
+    }
+    if (closeAt !== layer.length - 1) return null;
+    const inner = layer.slice(layer.indexOf("(") + 1, closeAt);
+    const args = splitTopLevelCss(inner, ",");
+    if (args.length < 2) return null;
+    let angleDeg = 180;
+    let stopArgs = args;
+    const first = args[0].trim();
+    if (/^to\s+/i.test(first) || /^[+-]?(?:\d+\.?\d*|\.\d+)(deg|rad|grad|turn)$/i.test(first)) {
+      const parsed = parseLinearGradientDirection(first, boxWidth, boxHeight);
+      if (parsed === null) return null;
+      angleDeg = parsed;
+      stopArgs = args.slice(1);
+    }
+    if (!stopArgs.length) return null;
+    const rad = angleDeg * Math.PI / 180;
+    const dx = Math.sin(rad);
+    const dy = -Math.cos(rad);
+    const lineLength = Math.max(1e-6, Math.abs(boxWidth * dx) + Math.abs(boxHeight * dy));
+    const rawStops = [];
+    for (const arg of stopArgs) {
+      const parsed = parseGradientStopPart(arg, lineLength);
+      if (!parsed) return null;
+      rawStops.push(...parsed);
+    }
+    if (!rawStops.length) return null;
+    if (rawStops.length === 1) {
+      const color = rawStops[0].color;
+      return { angleDeg, lineLength, stops: [{ pos: 0, color }, { pos: lineLength, color }] };
+    }
+    if (rawStops[0].pos === null) rawStops[0].pos = 0;
+    if (rawStops[rawStops.length - 1].pos === null) rawStops[rawStops.length - 1].pos = lineLength;
+    for (let i = 1; i < rawStops.length; i++) {
+      if (rawStops[i].pos !== null) continue;
+      let j = i;
+      while (j < rawStops.length && rawStops[j].pos === null) j++;
+      const left = rawStops[i - 1].pos;
+      const right = (_b = (_a = rawStops[j]) == null ? void 0 : _a.pos) != null ? _b : lineLength;
+      const count = j - i + 1;
+      for (let k = i; k < j; k++) rawStops[k].pos = left + (right - left) * (k - i + 1) / count;
+      i = j - 1;
+    }
+    const stops = [];
+    let previous = Number.NEGATIVE_INFINITY;
+    for (const stop of rawStops) {
+      const pos = Math.max(previous, (_c = stop.pos) != null ? _c : 0);
+      stops.push({ pos, color: stop.color });
+      previous = pos;
+    }
+    return { angleDeg, lineLength, stops };
+  }
+  function sampleLinearGradient(spec, position) {
+    const stops = spec.stops;
+    if (!stops.length) return { r: 0, g: 0, b: 0, a: 0 };
+    if (position <= stops[0].pos) return stops[0].color;
+    const last = stops[stops.length - 1];
+    if (position >= last.pos) return last.color;
+    for (let i = 1; i < stops.length; i++) {
+      const right = stops[i];
+      if (position > right.pos) continue;
+      const left = stops[i - 1];
+      if (right.pos <= left.pos + 1e-9) return right.color;
+      const t = (position - left.pos) / (right.pos - left.pos);
+      const aL = left.color.a, aR = right.color.a;
+      const a = aL + (aR - aL) * t;
+      if (a <= 1e-9) return { r: 0, g: 0, b: 0, a: 0 };
+      const mix = (cl, cr) => (cl * aL * (1 - t) + cr * aR * t) / a;
+      return {
+        r: mix(left.color.r, right.color.r),
+        g: mix(left.color.g, right.color.g),
+        b: mix(left.color.b, right.color.b),
+        a
+      };
+    }
+    return last.color;
+  }
+  function linearGradientRects(backgroundImage, rect, style, view, clip) {
+    const spec = parsePureLinearGradient(backgroundImage, rect.width, rect.height);
+    if (!spec) return null;
+    const sizeRaw = `${style.backgroundSize || ""}`.trim().toLowerCase();
+    if (sizeRaw && !["auto", "auto auto", "100% 100%"].includes(sizeRaw)) return null;
+    const width = rect.width, height = rect.height;
+    if (!(width > 0 && height > 0)) return null;
+    const x0 = rect.left + view.scrollX;
+    const y0 = rect.top + view.scrollY;
+    const radius = Math.min(Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0), Math.min(width, height) / 2);
+    const rad = spec.angleDeg * Math.PI / 180;
+    const dx = Math.sin(rad), dy = -Math.cos(rad);
+    const cx = x0 + width / 2, cy = y0 + height / 2;
+    const sample = (px, py) => gradientColorHex(
+      sampleLinearGradient(spec, spec.lineLength / 2 + (px - cx) * dx + (py - cy) * dy)
+    );
+    const cornerInset = (distance) => {
+      if (radius <= 0 || distance >= radius) return 0;
+      const d = Math.max(0, radius - Math.max(0, distance));
+      return radius - Math.sqrt(Math.max(0, radius * radius - d * d));
+    };
+    const output = [];
+    const pushBand = (bx0, by0, bx1, by1) => {
+      if (bx1 - bx0 < 0.05 || by1 - by0 < 0.05) return;
+      const band = {
+        type: "rect",
+        x: rounded2(bx0),
+        y: rounded2(by0),
+        width: rounded2(bx1 - bx0),
+        height: rounded2(by1 - by0),
+        fill: sample((bx0 + bx1) / 2, (by0 + by1) / 2),
+        radius: 0
+      };
+      const clipped = clampStructuredRect(band, clip);
+      if (clipped) output.push(clipped);
+    };
+    const axis = Math.abs(dx) <= 1e-6 ? "vertical" : Math.abs(dy) <= 1e-6 ? "horizontal" : "diagonal";
+    if (axis === "vertical") {
+      const bands = Math.max(2, Math.min(64, Math.ceil(height / 4)));
+      const step = height / bands;
+      for (let i = 0; i < bands; i++) {
+        const ry0 = i * step, ry1 = (i + 1) * step;
+        const inset = radius > 0 ? Math.max(cornerInset(ry0), cornerInset(height - ry1)) : 0;
+        pushBand(x0 + inset, y0 + ry0, x0 + width - inset, y0 + ry1);
+      }
+      return output;
+    }
+    if (axis === "horizontal") {
+      const bands = Math.max(2, Math.min(64, Math.ceil(width / 4)));
+      const step = width / bands;
+      for (let i = 0; i < bands; i++) {
+        const rx0 = i * step, rx1 = (i + 1) * step;
+        const inset = radius > 0 ? Math.max(cornerInset(rx0), cornerInset(width - rx1)) : 0;
+        pushBand(x0 + rx0, y0 + inset, x0 + rx1, y0 + height - inset);
+      }
+      return output;
+    }
+    const cellSize = Math.max(6, Math.sqrt(width * height / 120));
+    let cols = Math.max(1, Math.min(24, Math.ceil(width / cellSize)));
+    let rows = Math.max(1, Math.min(24, Math.ceil(height / cellSize)));
+    while (cols * rows > 144) {
+      if (cols >= rows && cols > 1) cols--;
+      else if (rows > 1) rows--;
+      else break;
+    }
+    const cw = width / cols, ch = height / rows;
+    for (let r = 0; r < rows; r++) {
+      const ry0 = r * ch, ry1 = (r + 1) * ch;
+      for (let c = 0; c < cols; c++) {
+        const rx0 = c * cw, rx1 = (c + 1) * cw;
+        let lx0 = rx0, lx1 = rx1, ly0 = ry0, ly1 = ry1;
+        if (radius > 0) {
+          if (rx0 < radius) lx0 = Math.max(lx0, Math.max(cornerInset(ry0), cornerInset(height - ry1)));
+          if (rx1 > width - radius) lx1 = Math.min(lx1, width - Math.max(cornerInset(ry0), cornerInset(height - ry1)));
+          if (ry0 < radius) ly0 = Math.max(ly0, Math.max(cornerInset(rx0), cornerInset(width - rx1)));
+          if (ry1 > height - radius) ly1 = Math.min(ly1, height - Math.max(cornerInset(rx0), cornerInset(width - rx1)));
+        }
+        pushBand(x0 + lx0, y0 + ly0, x0 + lx1, y0 + ly1);
+      }
+    }
+    return output;
+  }
   function imageFit(style) {
     return style.objectFit === "cover" || style.objectFit === "contain" ? style.objectFit : "fill";
   }
@@ -4529,12 +4857,12 @@ ${JSON.stringify(items)}`;
     return false;
   }
   function collectCardKeepSpans(document2, view, sourceWidth, sourceHeight, idealHeight, options = {}) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l;
     const spans = [];
-    const add = (el, rect) => {
+    const add = (el, rect, atomic = false) => {
       const top = Math.max(0, Math.min(sourceHeight, rect.top + view.scrollY));
       const bottom = Math.max(0, Math.min(sourceHeight, rect.bottom + view.scrollY));
-      if (bottom - top >= 44) spans.push({ top: rounded2(top), bottom: rounded2(bottom) });
+      if (bottom - top >= 44) spans.push(__spreadValues({ top: rounded2(top), bottom: rounded2(bottom) }, atomic ? { atomic: true } : {}));
     };
     const thumbnailHosts = /* @__PURE__ */ new Set();
     const candidates = Array.from(document2.body.querySelectorAll("a[href], article, li")).slice(0, 4e3);
@@ -4878,6 +5206,71 @@ ${JSON.stringify(items)}`;
       const top = rounded2(Math.max(0, Math.min(sourceHeight, targetRect.top + view.scrollY)));
       const bottom = rounded2(Math.max(0, Math.min(sourceHeight, targetRect.bottom + view.scrollY)));
       if (bottom - top >= 44) spans.push({ top, bottom, atomic: true });
+    }
+    const moduleNodes = Array.from(document2.body.querySelectorAll("section, div, article, aside, main")).slice(0, 4e3);
+    const moduleSeen = /* @__PURE__ */ new Set();
+    for (const el of moduleNodes) {
+      checkpoint2(options);
+      if (el.matches(OWN_UI2) || el.closest(OWN_UI2) || ((_k = options.omitElements) == null ? void 0 : _k.has(el))) continue;
+      if (el.matches("nav, header, footer, form")) continue;
+      if (isInFixedTree(el, view)) continue;
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width >= sourceWidth * 0.18 && rect.width <= sourceWidth + 1 && rect.height >= 44 && rect.height <= idealHeight * 0.85)) continue;
+      const style = view.getComputedStyle(el);
+      if (!style || style.display === "inline" || style.display === "contents" || style.display === "none") continue;
+      if (style.position === "fixed" || style.position === "sticky") continue;
+      const fill = androidColor(style.backgroundColor);
+      const borderWidth = ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"].reduce((sum, key2) => sum + Math.max(0, Number.parseFloat(style[key2]) || 0), 0);
+      const shadow = Boolean(style.boxShadow && style.boxShadow !== "none");
+      const radius = Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0);
+      const hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== "none");
+      if (fill || borderWidth > 0 || shadow || radius > 0 || hasBgImage) continue;
+      if (!visibleTextParent(el, view, { ignoreAriaHidden: options.ignoreAriaHidden })) continue;
+      const totalText = (el.textContent || "").replace(/\s+/g, "");
+      if (totalText.length < 4 || totalText.length > 1500) continue;
+      const visibleChildren = Array.from(el.children).map((child) => ({ child, box: child.getBoundingClientRect(), style: view.getComputedStyle(child) })).filter((item) => item.style && item.style.display !== "none" && item.style.visibility !== "hidden" && Number.parseFloat(item.style.opacity || "1") !== 0 && item.box.width > 1 && item.box.height > 1);
+      if (visibleChildren.length < 2) continue;
+      const blockText = (node) => (node.textContent || "").replace(/\s+/g, "");
+      let matched = false;
+      for (let i = 0; i < Math.min(2, visibleChildren.length - 1) && !matched; i++) {
+        const title = visibleChildren[i];
+        const titleText = blockText(title.child);
+        if (titleText.length < 1 || titleText.length > 40) continue;
+        if (title.box.height < 12 || title.box.height > 80) continue;
+        if (title.box.top < rect.top - 2 || title.box.top > rect.top + Math.max(48, rect.height * 0.35)) continue;
+        if (title.child.querySelector("img, svg, video, canvas, a, button, input, textarea, select")) continue;
+        for (let j = i + 1; j < visibleChildren.length; j++) {
+          const body = visibleChildren[j];
+          if (body.box.top < title.box.bottom - 8) continue;
+          const bodyText = blockText(body.child);
+          const hasMediaOrLink = Boolean(body.child.matches("a, img, video, canvas, ul, ol") || body.child.querySelector("a, img, video, canvas, ul, ol"));
+          if (bodyText.length < 8 && !hasMediaOrLink) continue;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) continue;
+      const top = Math.max(0, Math.min(sourceHeight, rect.top + view.scrollY));
+      const bottom = Math.max(0, Math.min(sourceHeight, rect.bottom + view.scrollY));
+      const key = `${rounded2(top)}:${rounded2(bottom)}`;
+      if (moduleSeen.has(key)) continue;
+      moduleSeen.add(key);
+      add(el, rect, true);
+    }
+    const mediaNodes = Array.from(document2.body.querySelectorAll("img, video, canvas")).slice(0, 1500);
+    for (const node of mediaNodes) {
+      checkpoint2(options);
+      if (((_l = options.omitElements) == null ? void 0 : _l.has(node)) || node.matches(OWN_UI2) || node.closest(OWN_UI2)) continue;
+      if (isInFixedTree(node, view)) continue;
+      const style = view.getComputedStyle(node);
+      if (style && (style.display === "none" || style.visibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0)) continue;
+      const rect = node.getBoundingClientRect();
+      if (!(rect.width >= 24 && rect.height >= 24 && rect.height <= idealHeight * 0.85)) continue;
+      const top = Math.max(0, Math.min(sourceHeight, rect.top + view.scrollY));
+      const bottom = Math.max(0, Math.min(sourceHeight, rect.bottom + view.scrollY));
+      if (bottom - top < 24) continue;
+      if (spans.some((span) => span.top <= top + 0.5 && span.bottom >= bottom - 0.5)) continue;
+      spans.push({ top: rounded2(top), bottom: rounded2(bottom), atomic: true });
     }
     return spans;
   }
@@ -5480,7 +5873,7 @@ ${JSON.stringify(items)}`;
     }
   }
   async function captureStructuredDocumentExpanded(document2, options = {}, expanded = false, width = capturePageWidth(document2), fontPreload = null) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const view = document2.defaultView;
     if (!view || !document2.body) throw new Error("EMPTY_PAGE");
     checkpoint2(options);
@@ -6711,19 +7104,24 @@ ${JSON.stringify(items)}`;
         unsupported++;
         pushLoss({ code: "OPAQUE_REGION", count: 1, bbox: sourceBbox(element), mechanism: "M1", severity: "opaque", category: "F1", reason: `<${tag.toLowerCase()}> embedded region cannot be enumerated into DOM text (cross-origin or opaque plugin); ledgered explicitly` });
       } else if (rect.width > 0 && rect.height > 0) {
-        const pseudoBgVisible = elementVisibleBox(element);
-        if (pseudoBgVisible) addPseudoBackground(element, rect, pseudoBgVisible);
-        const complex = Boolean(style.backgroundImage && style.backgroundImage !== "none" || style.clipPath && style.clipPath !== "none" || style.maskImage && style.maskImage !== "none");
+        const visible = elementVisibleBox(element);
+        if (visible) addPseudoBackground(element, rect, visible);
+        const hasClipPath = Boolean(style.clipPath && style.clipPath !== "none");
+        const hasMaskImage = Boolean(style.maskImage && style.maskImage !== "none");
         const hasBlend = Boolean(style.mixBlendMode && style.mixBlendMode !== "normal");
+        let gradientBands = null;
+        if (!hasClipPath && !hasMaskImage && !hasBlend && visible && style.backgroundImage && style.backgroundImage !== "none") {
+          const gradientClip = (_c = elementDecorationBox(element)) != null ? _c : visible;
+          gradientBands = linearGradientRects(style.backgroundImage, rect, style, view, gradientClip);
+        }
+        const complex = Boolean(style.backgroundImage && style.backgroundImage !== "none" && !gradientBands || hasClipPath || hasMaskImage);
         if (complex || hasBlend) {
           addFallback(element, "fallback", true, true);
           if (hasBlend) {
             pushLoss({ code: "BLEND_RASTERIZED", count: 1, bbox: sourceBbox(element), mechanism: "M9", severity: "degraded", category: "F5", reason: `mix-blend-mode=${style.mixBlendMode} has no PDF display-list state here; decoration rasterized locally and ledgered` });
           }
-          const visible = elementVisibleBox(element);
           if (visible) drawPseudoIcons(element, rect, visible);
         } else {
-          const visible = elementVisibleBox(element);
           if (visible) {
             const ancestorClip = visibleAncestorClipBox(document2, element);
             const shadowClip = {
@@ -6736,10 +7134,32 @@ ${JSON.stringify(items)}`;
               const clipped = clampStructuredRect(item, shadowClip);
               if (clipped) record(clipped, element);
             }
-            const decorationBox = (_c = elementDecorationBox(element)) != null ? _c : visible;
-            for (const item of decoration(element, style, rect, view)) {
-              const clipped = clampStructuredRect(item, decorationBox);
-              if (clipped) record(clipped, element);
+            const decorationBox = (_d = elementDecorationBox(element)) != null ? _d : visible;
+            if (gradientBands) {
+              const fill = androidColor(style.backgroundColor);
+              if (fill) {
+                const baseFill = {
+                  type: "rect",
+                  x: rounded2(rect.left + view.scrollX),
+                  y: rounded2(rect.top + view.scrollY),
+                  width: rounded2(rect.width),
+                  height: rounded2(rect.height),
+                  fill,
+                  radius: Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0)
+                };
+                const clippedFill = clampStructuredRect(baseFill, decorationBox);
+                if (clippedFill) record(clippedFill, element);
+              }
+              for (const band of gradientBands) record(band, element);
+              for (const item of decoration(element, style, rect, view, false)) {
+                const clipped = clampStructuredRect(item, decorationBox);
+                if (clipped) record(clipped, element);
+              }
+            } else {
+              for (const item of decoration(element, style, rect, view)) {
+                const clipped = clampStructuredRect(item, decorationBox);
+                if (clipped) record(clipped, element);
+              }
             }
             drawPseudoIcons(element, rect, visible);
           }
@@ -9021,7 +9441,7 @@ ${JSON.stringify(l.fragments)}`;
   }
 
   // src/main.ts
-  var SCRIPT_VERSION = "0.4.0-rc.5";
+  var SCRIPT_VERSION = "0.4.0-rc.6";
   var MODE_PROMPT_OPT_OUT_KEY = "modePromptOptOut";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
@@ -10154,7 +10574,7 @@ ${JSON.stringify(l.fragments)}`;
         case "TRUSTED_SURFACE_UNAVAILABLE":
           return "\u5F53\u524D\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u6805\u683C\u622A\u56FE\u9762\uFF0C\u4E0D\u80FD\u627F\u8BFA U_ref \u89C6\u89C9\u539F\u6837\uFF1A\u8BF7\u5728\u6269\u5C55/\u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\u4F7F\u7528\uFF0C\u6216\u663E\u5F0F\u6539\u9009\u8BED\u4E49\u6A21\u5F0F";
         case "UNSUPPORTED_CONTRACT_VERSION":
-          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.5 \u53CA\u4EE5\u4E0A";
+          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.6 \u53CA\u4EE5\u4E0A";
         default:
           return `\u751F\u6210\u5931\u8D25\uFF1A${code.slice(0, 90)}`;
       }
