@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.4.0-rc.8
+// @version      0.4.0-rc.9
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @noframes
@@ -1707,17 +1707,20 @@
     if (element.matches(OWN_UI) || element.closest(OWN_UI) || element.closest("svg,canvas")) return false;
     const style = view.getComputedStyle(element);
     if (style.display === "none" || style.visibility === "hidden" || Number.parseFloat(style.opacity || "1") === 0) return false;
+    const overflowX = style.overflowX || style.overflow || "";
     const overflowY = style.overflowY || style.overflow || "";
-    if (!/(auto|scroll|overlay)/.test(overflowY)) return false;
+    const verticalScrollable = /(auto|scroll|overlay)/.test(overflowY);
+    const horizontalScrollable = /(auto|scroll|overlay)/.test(overflowX);
+    if (!verticalScrollable && !horizontalScrollable) return false;
     const root = view.document.documentElement;
     const viewportWidth = Math.max(view.innerWidth || 0, (root == null ? void 0 : root.clientWidth) || 0);
+    const viewportHeight = Math.max(view.innerHeight || 0, (root == null ? void 0 : root.clientHeight) || 0);
     const box = element.getBoundingClientRect();
     if (box.width < 160 || box.height < 160) return false;
     if (viewportWidth >= 160 && box.width < viewportWidth * 0.5) return false;
-    const clientHeight = element.clientHeight || 0;
-    const scrollHeight = element.scrollHeight || 0;
-    if (clientHeight <= 0 || scrollHeight <= clientHeight + 40 || scrollHeight < clientHeight * 1.08) return false;
-    const viewportHeight = Math.max(view.innerHeight || 0, (root == null ? void 0 : root.clientHeight) || 0);
+    const verticalExtent = verticalScrollable && element.clientHeight > 0 && element.scrollHeight > element.clientHeight + 40 && element.scrollHeight >= element.clientHeight * 1.08;
+    const horizontalExtent = horizontalScrollable && element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 40 && element.scrollWidth >= element.clientWidth * 1.08;
+    if (!verticalExtent && !horizontalExtent) return false;
     if (viewportHeight >= 160 && box.height < viewportHeight * 0.6) return false;
     if (isFixedPositioned(view, element)) return false;
     return true;
@@ -1740,6 +1743,27 @@
     const candidates = findExpandableScrollContainers(document2);
     if (!candidates.length) return { count: 0, restore: () => {
     } };
+    const shellSet = new Set(candidates);
+    const viewportWidth = Math.max(view.innerWidth || 0, root.clientWidth || 0);
+    const viewportHeight = Math.max(view.innerHeight || 0, root.clientHeight || 0);
+    for (const candidate of candidates) {
+      let parent = candidate.parentElement;
+      while (parent && parent !== document2.body && parent !== root) {
+        if (!parent.matches(OWN_UI) && !parent.closest(OWN_UI) && !parent.closest("svg,canvas")) {
+          const style = view.getComputedStyle(parent);
+          const overflowX = style.overflowX || style.overflow || "";
+          const overflowY = style.overflowY || style.overflow || "";
+          const clips = overflowX && overflowX !== "visible" || overflowY && overflowY !== "visible";
+          if (clips) {
+            const box = parent.getBoundingClientRect();
+            const large = box.width >= 160 && box.height >= 160 && (viewportWidth < 160 || box.width >= viewportWidth * 0.5) && (viewportHeight < 160 || box.height >= viewportHeight * 0.5);
+            if (large) shellSet.add(parent);
+          }
+        }
+        parent = parent.parentElement;
+      }
+    }
+    const shells = Array.from(shellSet);
     const saved = [];
     const mark = (element, value, pinnedWidth) => {
       var _a;
@@ -1747,7 +1771,9 @@
       saved.push({
         element,
         previous: element.getAttribute(EXPAND_ATTR),
-        previousWidth: ((_a = htmlElement.style) == null ? void 0 : _a.getPropertyValue(EXPAND_WIDTH_VAR)) || ""
+        previousWidth: ((_a = htmlElement.style) == null ? void 0 : _a.getPropertyValue(EXPAND_WIDTH_VAR)) || "",
+        previousScrollLeft: typeof htmlElement.scrollLeft === "number" ? htmlElement.scrollLeft : void 0,
+        previousScrollTop: typeof htmlElement.scrollTop === "number" ? htmlElement.scrollTop : void 0
       });
       if (pinnedWidth !== void 0) htmlElement.style.setProperty(EXPAND_WIDTH_VAR, `${pinnedWidth}px`);
       element.setAttribute(EXPAND_ATTR, value);
@@ -1768,9 +1794,14 @@
     styleElement.id = EXPAND_STYLE_ID;
     styleElement.textContent = EXPAND_CSS;
     (document2.head || root).appendChild(styleElement);
-    for (const element of candidates) mark(element, "pin", Math.round(pinWidthFor(element) * 100) / 100);
+    for (const element of shells) mark(element, "pin", Math.round(pinWidthFor(element) * 100) / 100);
     mark(root, "root");
     if (document2.body !== root) mark(document2.body, "root");
+    for (const element of shells) {
+      const htmlElement = element;
+      if (typeof htmlElement.scrollLeft === "number" && htmlElement.scrollLeft !== 0) htmlElement.scrollLeft = 0;
+      if (typeof htmlElement.scrollTop === "number" && htmlElement.scrollTop !== 0) htmlElement.scrollTop = 0;
+    }
     void root.getBoundingClientRect();
     return {
       count: candidates.length,
@@ -1778,11 +1809,13 @@
         for (const item of saved) {
           const htmlElement = item.element;
           if (item.previous === null) item.element.removeAttribute(EXPAND_ATTR);
-          else item.element.setAttribute(EXPAND_ATTR, item.previous);
+          else if (item.previous !== void 0) item.element.setAttribute(EXPAND_ATTR, item.previous);
           if (htmlElement.style) {
             if (item.previousWidth) htmlElement.style.setProperty(EXPAND_WIDTH_VAR, item.previousWidth);
             else htmlElement.style.removeProperty(EXPAND_WIDTH_VAR);
           }
+          if (item.previousScrollLeft !== void 0) htmlElement.scrollLeft = item.previousScrollLeft;
+          if (item.previousScrollTop !== void 0) htmlElement.scrollTop = item.previousScrollTop;
         }
         styleElement.remove();
       }
@@ -9585,7 +9618,7 @@ ${JSON.stringify(l.fragments)}`;
   }
 
   // src/main.ts
-  var SCRIPT_VERSION = "0.4.0-rc.8";
+  var SCRIPT_VERSION = "0.4.0-rc.9";
   var MODE_PROMPT_OPT_OUT_KEY = "modePromptOptOut";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
@@ -10718,7 +10751,7 @@ ${JSON.stringify(l.fragments)}`;
         case "TRUSTED_SURFACE_UNAVAILABLE":
           return "\u5F53\u524D\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u6805\u683C\u622A\u56FE\u9762\uFF0C\u4E0D\u80FD\u627F\u8BFA U_ref \u89C6\u89C9\u539F\u6837\uFF1A\u8BF7\u5728\u6269\u5C55/\u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\u4F7F\u7528\uFF0C\u6216\u663E\u5F0F\u6539\u9009\u8BED\u4E49\u6A21\u5F0F";
         case "UNSUPPORTED_CONTRACT_VERSION":
-          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.8 \u53CA\u4EE5\u4E0A";
+          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.9 \u53CA\u4EE5\u4E0A";
         default:
           return `\u751F\u6210\u5931\u8D25\uFF1A${code.slice(0, 90)}`;
       }
