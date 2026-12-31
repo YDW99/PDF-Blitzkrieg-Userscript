@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.4.0-rc.7
+// @version      0.4.0-rc.8
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @noframes
@@ -1436,8 +1436,20 @@
     }
     return false;
   }
+  function hiddenInsideClosedDetails(element) {
+    let current = element.parentElement;
+    while (current) {
+      if (current.tagName === "DETAILS" && !current.open) {
+        const summary = Array.from(current.children).find((child) => child.tagName === "SUMMARY") || null;
+        if (!summary || !summary.contains(element)) return true;
+      }
+      if (current === element.ownerDocument.body) break;
+      current = current.parentElement;
+    }
+    return false;
+  }
   function visibleParent(element, view, allowAriaHidden, ignoreAriaHidden = false) {
-    if (element.closest(OWN_UI) || element.closest(HIDDEN_SELECTOR)) return false;
+    if (element.closest(OWN_UI) || element.closest(HIDDEN_SELECTOR) || hiddenInsideClosedDetails(element)) return false;
     const inSvg = element.namespaceURI === SVG_NS || Boolean(element.closest("svg"));
     let current = element;
     while (current) {
@@ -4328,6 +4340,46 @@ ${JSON.stringify(items)}`;
     modernColorCache.set(input, result);
     return result;
   }
+  function clipCoordinateFraction(token2, axisSize) {
+    const value = token2.trim().toLowerCase();
+    if (!value) return null;
+    if (value === "0") return 0;
+    const percent = /^([+-]?[\d.]+)%$/.exec(value);
+    if (percent) return Number.parseFloat(percent[1]) / 100;
+    const pixels = /^([+-]?[\d.]+)px$/.exec(value);
+    if (pixels) return axisSize > 0 ? Number.parseFloat(pixels[1]) / axisSize : null;
+    return null;
+  }
+  function clipPathIsFullRect(clipPath, width, height) {
+    const cp = (clipPath || "").trim().toLowerCase();
+    if (!cp || cp === "none") return false;
+    if (cp.startsWith("inset(") && cp.endsWith(")")) {
+      const inner = cp.slice(6, -1).split(/\s+round\s+/i)[0].trim();
+      if (!inner) return true;
+      const tokens = inner.split(/\s+/);
+      return tokens.length >= 1 && tokens.length <= 4 && tokens.every((token2) => /^[+-]?0(?:\.0+)?(?:px|%|em|rem|vw|vh)?$/.test(token2));
+    }
+    if (cp.startsWith("polygon(") && cp.endsWith(")")) {
+      let inner = cp.slice(8, -1).trim();
+      if (/^(nonzero|evenodd)\s*,/.test(inner)) inner = inner.replace(/^(nonzero|evenodd)\s*,/, "").trim();
+      const points = splitTopLevelCss(inner, ",");
+      if (points.length < 4) return false;
+      const corners = /* @__PURE__ */ new Set();
+      for (const point of points) {
+        const tokens = splitCssSpaceTokens(point.trim());
+        if (tokens.length < 2) return false;
+        const x = clipCoordinateFraction(tokens[0], width);
+        const y = clipCoordinateFraction(tokens[1], height);
+        if (x === null || y === null) return false;
+        const nx = Math.abs(x) < 0.01 ? "0" : Math.abs(x - 1) < 0.01 ? "1" : null;
+        const ny = Math.abs(y) < 0.01 ? "0" : Math.abs(y - 1) < 0.01 ? "1" : null;
+        if (nx === null || ny === null) return false;
+        corners.add(`${nx}${ny}`);
+      }
+      return corners.size === 4 && corners.has("00") && corners.has("10") && corners.has("01") && corners.has("11");
+    }
+    return false;
+  }
   function androidColor(value) {
     const input = value.trim().toLowerCase();
     if (!input || input === "transparent") return null;
@@ -6129,7 +6181,7 @@ ${JSON.stringify(items)}`;
       const y = Math.max(0, visible.top + view.scrollY);
       const right = Math.min(width, visible.right + view.scrollX);
       const bottom = Math.min(height, visible.bottom + view.scrollY);
-      if (right - x < 2.5 || bottom - y < 2.5) return null;
+      if (right - x < 0.5 || bottom - y < 0.5) return null;
       return { x, y, right, bottom };
     };
     const elementDecorationBox = (element) => {
@@ -7198,7 +7250,7 @@ ${JSON.stringify(items)}`;
       } else if (rect.width > 0 && rect.height > 0) {
         const visible = elementVisibleBox(element);
         if (visible) addPseudoBackground(element, rect, visible);
-        const hasClipPath = Boolean(style.clipPath && style.clipPath !== "none");
+        const hasClipPath = Boolean(style.clipPath && style.clipPath !== "none" && !clipPathIsFullRect(style.clipPath, rect.width, rect.height));
         const hasMaskImage = Boolean(style.maskImage && style.maskImage !== "none");
         const hasBlend = Boolean(style.mixBlendMode && style.mixBlendMode !== "normal");
         let gradientBands = null;
@@ -9533,7 +9585,7 @@ ${JSON.stringify(l.fragments)}`;
   }
 
   // src/main.ts
-  var SCRIPT_VERSION = "0.4.0-rc.7";
+  var SCRIPT_VERSION = "0.4.0-rc.8";
   var MODE_PROMPT_OPT_OUT_KEY = "modePromptOptOut";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
@@ -10666,7 +10718,7 @@ ${JSON.stringify(l.fragments)}`;
         case "TRUSTED_SURFACE_UNAVAILABLE":
           return "\u5F53\u524D\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u6805\u683C\u622A\u56FE\u9762\uFF0C\u4E0D\u80FD\u627F\u8BFA U_ref \u89C6\u89C9\u539F\u6837\uFF1A\u8BF7\u5728\u6269\u5C55/\u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\u4F7F\u7528\uFF0C\u6216\u663E\u5F0F\u6539\u9009\u8BED\u4E49\u6A21\u5F0F";
         case "UNSUPPORTED_CONTRACT_VERSION":
-          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.7 \u53CA\u4EE5\u4E0A";
+          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.8 \u53CA\u4EE5\u4E0A";
         default:
           return `\u751F\u6210\u5931\u8D25\uFF1A${code.slice(0, 90)}`;
       }
