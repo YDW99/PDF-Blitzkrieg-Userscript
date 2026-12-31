@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDF Blitzkrieg Extractor
 // @namespace    dev.pdfblitzkrieg
-// @version      0.4.0-rc.6
+// @version      0.4.0-rc.7
 // @description  Preserve independent text, images, icons and decorations in browser order, then generate PDF through the local Android bridge.
 // @match        *://*/*
 // @noframes
@@ -3485,6 +3485,24 @@
         pool.add(cfg.sorted[idx]);
       }
     }
+    const softLo = lowerBoundNum(cfg.softEdges, top + cfg.tinySlice);
+    const softHi = lowerBoundNum(cfg.softEdges, hiY);
+    const softCount = softHi - softLo;
+    if (softCount > 0) {
+      if (softCount <= 32) {
+        for (let idx = softLo; idx < softHi; idx++) pool.add(cfg.softEdges[idx]);
+      } else {
+        const softIdeal = lowerBoundNum(cfg.softEdges, top + cfg.idealHeight);
+        for (let d = -12; d <= 12; d++) {
+          const idx = softIdeal + d;
+          if (idx >= softLo && idx < softHi) pool.add(cfg.softEdges[idx]);
+        }
+        for (let s = 0; s < 4; s++) {
+          const idx = softLo + Math.min(softCount - 1, Math.floor(softCount * s / 4));
+          pool.add(cfg.softEdges[idx]);
+        }
+      }
+    }
     return Array.from(pool);
   }
   var BRANCH_LIMIT = 10;
@@ -3578,6 +3596,7 @@
     for (const span of softRaw) softBottomRounds.set(Math.round(span.bottom), span.bottom - span.top);
     const lineBottoms = merged.map((span) => Math.ceil(span.bottom - 1e-6));
     const softEdges = softRaw.flatMap((span) => [Math.round(span.top), Math.round(span.bottom)]);
+    const sortedSoftEdges = Array.from(new Set(softEdges.filter((value) => Number.isFinite(value) && value > 0 && value < sourceHeight).map((value) => Math.round(value)))).sort((a, b) => a - b);
     const sorted = Array.from(new Set([...boundaries, ...lineBottoms, ...softEdges].filter((value) => Number.isFinite(value) && value > 0 && value < sourceHeight).map((value) => Math.round(value)))).sort((a, b) => a - b);
     const countCutSpans = (cut) => rawSpans.reduce((count, span) => count + (span.top < cut - 0.01 && span.bottom > cut + 0.01 ? 1 : 0), 0);
     const cutsTextLine = createTextLineCutTester(merged);
@@ -3592,6 +3611,7 @@
       maxCap: 1 + cardOver,
       minFill,
       softTops,
+      softEdges: sortedSoftEdges,
       softBottomRounds,
       check: () => {
         var _a2;
@@ -4665,13 +4685,9 @@ ${JSON.stringify(items)}`;
     if (!positions.length) return [{ pos: null, color }];
     return positions.map((pos) => ({ pos, color }));
   }
-  function parsePureLinearGradient(backgroundImage, boxWidth, boxHeight) {
+  function parseLinearGradientLayer(rawLayer, boxWidth, boxHeight) {
     var _a, _b, _c;
-    const raw = (backgroundImage || "").trim();
-    if (!raw || raw === "none") return null;
-    const layers = splitTopLevelCss(raw, ",");
-    if (layers.length !== 1) return null;
-    const layer = layers[0].trim();
+    const layer = rawLayer.trim();
     if (!/^linear-gradient\(/i.test(layer)) return null;
     if (/\sin\s+[a-z0-9-]+/i.test(layer)) return null;
     let depth = 0;
@@ -4762,84 +4778,160 @@ ${JSON.stringify(items)}`;
     }
     return last.color;
   }
+  function splitStyleLayers(value) {
+    const raw = `${value || ""}`.trim();
+    if (!raw) return [];
+    return splitTopLevelCss(raw, ",").map((part) => part.trim().toLowerCase());
+  }
+  function styleLayerValue(values, index, fallback) {
+    if (!values.length) return fallback;
+    return values[index % values.length] || fallback;
+  }
+  function gradientStopsAreSolid(spec) {
+    if (spec.stops.length < 2) return true;
+    const first = spec.stops[0].color;
+    return spec.stops.every((stop) => Math.abs(stop.color.r - first.r) < 0.01 && Math.abs(stop.color.g - first.g) < 0.01 && Math.abs(stop.color.b - first.b) < 0.01 && Math.abs(stop.color.a - first.a) < 0.01);
+  }
   function linearGradientRects(backgroundImage, rect, style, view, clip) {
-    const spec = parsePureLinearGradient(backgroundImage, rect.width, rect.height);
-    if (!spec) return null;
-    const sizeRaw = `${style.backgroundSize || ""}`.trim().toLowerCase();
-    if (sizeRaw && !["auto", "auto auto", "100% 100%"].includes(sizeRaw)) return null;
+    var _a;
+    const raw = (backgroundImage || "").trim();
+    if (!raw || raw === "none") return null;
+    const layers = splitTopLevelCss(raw, ",");
+    if (!layers.length || layers.length > 8) return null;
+    if (layers.some((layer) => !/^linear-gradient\(/i.test(layer.trim()))) return null;
     const width = rect.width, height = rect.height;
     if (!(width > 0 && height > 0)) return null;
+    const styleAny = style;
+    const clips = splitStyleLayers(style.backgroundClip);
+    const sizes = splitStyleLayers(style.backgroundSize);
+    const positions = splitStyleLayers(style.backgroundPosition);
+    const blends = splitStyleLayers(styleAny.backgroundBlendMode);
+    const borderTop = Math.max(0, Number.parseFloat(style.borderTopWidth) || 0);
+    const borderRight = Math.max(0, Number.parseFloat(style.borderRightWidth) || 0);
+    const borderBottom = Math.max(0, Number.parseFloat(style.borderBottomWidth) || 0);
+    const borderLeft = Math.max(0, Number.parseFloat(style.borderLeftWidth) || 0);
+    const paddingTop = Math.max(0, Number.parseFloat(style.paddingTop) || 0);
+    const paddingRight = Math.max(0, Number.parseFloat(style.paddingRight) || 0);
+    const paddingBottom = Math.max(0, Number.parseFloat(style.paddingBottom) || 0);
+    const paddingLeft = Math.max(0, Number.parseFloat(style.paddingLeft) || 0);
     const x0 = rect.left + view.scrollX;
     const y0 = rect.top + view.scrollY;
-    const radius = Math.min(Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0), Math.min(width, height) / 2);
-    const rad = spec.angleDeg * Math.PI / 180;
-    const dx = Math.sin(rad), dy = -Math.cos(rad);
-    const cx = x0 + width / 2, cy = y0 + height / 2;
-    const sample = (px, py) => gradientColorHex(
-      sampleLinearGradient(spec, spec.lineLength / 2 + (px - cx) * dx + (py - cy) * dy)
-    );
-    const cornerInset = (distance) => {
-      if (radius <= 0 || distance >= radius) return 0;
-      const d = Math.max(0, radius - Math.max(0, distance));
-      return radius - Math.sqrt(Math.max(0, radius * radius - d * d));
-    };
+    const outerRadius = Math.min(Math.max(0, Number.parseFloat(style.borderTopLeftRadius) || 0), Math.min(width, height) / 2);
     const output = [];
-    const pushBand = (bx0, by0, bx1, by1) => {
-      if (bx1 - bx0 < 0.05 || by1 - by0 < 0.05) return;
-      const band = {
-        type: "rect",
-        x: rounded2(bx0),
-        y: rounded2(by0),
-        width: rounded2(bx1 - bx0),
-        height: rounded2(by1 - by0),
-        fill: sample((bx0 + bx1) / 2, (by0 + by1) / 2),
-        radius: 0
+    for (let layerIndex = layers.length - 1; layerIndex >= 0; layerIndex--) {
+      const clipKind = styleLayerValue(clips, layerIndex, "border-box");
+      const sizeValue = styleLayerValue(sizes, layerIndex, "auto");
+      const positionValue = styleLayerValue(positions, layerIndex, "0% 0%");
+      const blendValue = styleLayerValue(blends, layerIndex, "normal");
+      if (!["border-box", "padding-box", "content-box"].includes(clipKind)) return null;
+      if (sizeValue && !["auto", "auto auto", "100% 100%"].includes(sizeValue)) return null;
+      if (positionValue && !["0% 0%", "0px 0px", "0% 0px", "0px 0%"].includes(positionValue)) return null;
+      if (blendValue && blendValue !== "normal") return null;
+      let insetLeft = 0, insetTop = 0, insetRight = 0, insetBottom = 0;
+      if (clipKind !== "border-box") {
+        insetLeft += borderLeft;
+        insetTop += borderTop;
+        insetRight += borderRight;
+        insetBottom += borderBottom;
+      }
+      if (clipKind === "content-box") {
+        insetLeft += paddingLeft;
+        insetTop += paddingTop;
+        insetRight += paddingRight;
+        insetBottom += paddingBottom;
+      }
+      const bx0 = x0 + insetLeft;
+      const by0 = y0 + insetTop;
+      const bw = width - insetLeft - insetRight;
+      const bh = height - insetTop - insetBottom;
+      if (!(bw > 0 && bh > 0)) continue;
+      const spec = parseLinearGradientLayer(layers[layerIndex], bw, bh);
+      if (!spec) return null;
+      const radius = Math.min(Math.max(0, outerRadius - Math.max(insetLeft, insetTop, insetRight, insetBottom)), Math.min(bw, bh) / 2);
+      if (gradientStopsAreSolid(spec)) {
+        const color = (_a = spec.stops[0]) == null ? void 0 : _a.color;
+        if (!color || color.a <= 1e-6) continue;
+        const solid = {
+          type: "rect",
+          x: rounded2(bx0),
+          y: rounded2(by0),
+          width: rounded2(bw),
+          height: rounded2(bh),
+          fill: gradientColorHex(color),
+          radius
+        };
+        const clipped = clampStructuredRect(solid, clip);
+        if (clipped) output.push(clipped);
+        continue;
+      }
+      const rad = spec.angleDeg * Math.PI / 180;
+      const dx = Math.sin(rad), dy = -Math.cos(rad);
+      const cx = bx0 + bw / 2, cy = by0 + bh / 2;
+      const sample = (px, py) => gradientColorHex(
+        sampleLinearGradient(spec, spec.lineLength / 2 + (px - cx) * dx + (py - cy) * dy)
+      );
+      const cornerInset = (distance) => {
+        if (radius <= 0 || distance >= radius) return 0;
+        const d = Math.max(0, radius - Math.max(0, distance));
+        return radius - Math.sqrt(Math.max(0, radius * radius - d * d));
       };
-      const clipped = clampStructuredRect(band, clip);
-      if (clipped) output.push(clipped);
-    };
-    const axis = Math.abs(dx) <= 1e-6 ? "vertical" : Math.abs(dy) <= 1e-6 ? "horizontal" : "diagonal";
-    if (axis === "vertical") {
-      const bands = Math.max(2, Math.min(64, Math.ceil(height / 4)));
-      const step = height / bands;
-      for (let i = 0; i < bands; i++) {
-        const ry0 = i * step, ry1 = (i + 1) * step;
-        const inset = radius > 0 ? Math.max(cornerInset(ry0), cornerInset(height - ry1)) : 0;
-        pushBand(x0 + inset, y0 + ry0, x0 + width - inset, y0 + ry1);
-      }
-      return output;
-    }
-    if (axis === "horizontal") {
-      const bands = Math.max(2, Math.min(64, Math.ceil(width / 4)));
-      const step = width / bands;
-      for (let i = 0; i < bands; i++) {
-        const rx0 = i * step, rx1 = (i + 1) * step;
-        const inset = radius > 0 ? Math.max(cornerInset(rx0), cornerInset(width - rx1)) : 0;
-        pushBand(x0 + rx0, y0 + inset, x0 + rx1, y0 + height - inset);
-      }
-      return output;
-    }
-    const cellSize = Math.max(6, Math.sqrt(width * height / 120));
-    let cols = Math.max(1, Math.min(24, Math.ceil(width / cellSize)));
-    let rows = Math.max(1, Math.min(24, Math.ceil(height / cellSize)));
-    while (cols * rows > 144) {
-      if (cols >= rows && cols > 1) cols--;
-      else if (rows > 1) rows--;
-      else break;
-    }
-    const cw = width / cols, ch = height / rows;
-    for (let r = 0; r < rows; r++) {
-      const ry0 = r * ch, ry1 = (r + 1) * ch;
-      for (let c = 0; c < cols; c++) {
-        const rx0 = c * cw, rx1 = (c + 1) * cw;
-        let lx0 = rx0, lx1 = rx1, ly0 = ry0, ly1 = ry1;
-        if (radius > 0) {
-          if (rx0 < radius) lx0 = Math.max(lx0, Math.max(cornerInset(ry0), cornerInset(height - ry1)));
-          if (rx1 > width - radius) lx1 = Math.min(lx1, width - Math.max(cornerInset(ry0), cornerInset(height - ry1)));
-          if (ry0 < radius) ly0 = Math.max(ly0, Math.max(cornerInset(rx0), cornerInset(width - rx1)));
-          if (ry1 > height - radius) ly1 = Math.min(ly1, height - Math.max(cornerInset(rx0), cornerInset(width - rx1)));
+      const pushBand = (x1, y1, x2, y2) => {
+        if (x2 - x1 < 0.05 || y2 - y1 < 0.05) return;
+        const band = {
+          type: "rect",
+          x: rounded2(x1),
+          y: rounded2(y1),
+          width: rounded2(x2 - x1),
+          height: rounded2(y2 - y1),
+          fill: sample((x1 + x2) / 2, (y1 + y2) / 2),
+          radius: 0
+        };
+        const clipped = clampStructuredRect(band, clip);
+        if (clipped) output.push(clipped);
+      };
+      const axis = Math.abs(dx) <= 1e-6 ? "vertical" : Math.abs(dy) <= 1e-6 ? "horizontal" : "diagonal";
+      if (axis === "vertical") {
+        const bands = Math.max(2, Math.min(64, Math.ceil(bh / 4)));
+        const step = bh / bands;
+        for (let i = 0; i < bands; i++) {
+          const ry0 = i * step, ry1 = (i + 1) * step;
+          const inset = radius > 0 ? Math.max(cornerInset(ry0), cornerInset(bh - ry1)) : 0;
+          pushBand(bx0 + inset, by0 + ry0, bx0 + bw - inset, by0 + ry1);
         }
-        pushBand(x0 + lx0, y0 + ly0, x0 + lx1, y0 + ly1);
+        continue;
+      }
+      if (axis === "horizontal") {
+        const bands = Math.max(2, Math.min(64, Math.ceil(bw / 4)));
+        const step = bw / bands;
+        for (let i = 0; i < bands; i++) {
+          const rx0 = i * step, rx1 = (i + 1) * step;
+          const inset = radius > 0 ? Math.max(cornerInset(rx0), cornerInset(bw - rx1)) : 0;
+          pushBand(bx0 + rx0, by0 + inset, bx0 + rx1, by0 + bh - inset);
+        }
+        continue;
+      }
+      const cellSize = Math.max(6, Math.sqrt(bw * bh / 120));
+      let cols = Math.max(1, Math.min(24, Math.ceil(bw / cellSize)));
+      let rows = Math.max(1, Math.min(24, Math.ceil(bh / cellSize)));
+      while (cols * rows > 144) {
+        if (cols >= rows && cols > 1) cols--;
+        else if (rows > 1) rows--;
+        else break;
+      }
+      const cw = bw / cols, ch = bh / rows;
+      for (let r = 0; r < rows; r++) {
+        const ry0 = r * ch, ry1 = (r + 1) * ch;
+        for (let c = 0; c < cols; c++) {
+          const rx0 = c * cw, rx1 = (c + 1) * cw;
+          let lx0 = rx0, lx1 = rx1, ly0 = ry0, ly1 = ry1;
+          if (radius > 0) {
+            if (rx0 < radius) lx0 = Math.max(lx0, Math.max(cornerInset(ry0), cornerInset(bh - ry1)));
+            if (rx1 > bw - radius) lx1 = Math.min(lx1, bw - Math.max(cornerInset(ry0), cornerInset(bh - ry1)));
+            if (ry0 < radius) ly0 = Math.max(ly0, Math.max(cornerInset(rx0), cornerInset(bw - rx1)));
+            if (ry1 > bh - radius) ly1 = Math.min(ly1, bh - Math.max(cornerInset(rx0), cornerInset(bw - rx1)));
+          }
+          pushBand(bx0 + lx0, by0 + ly0, bx0 + lx1, by0 + ly1);
+        }
       }
     }
     return output;
@@ -9441,7 +9533,7 @@ ${JSON.stringify(l.fragments)}`;
   }
 
   // src/main.ts
-  var SCRIPT_VERSION = "0.4.0-rc.6";
+  var SCRIPT_VERSION = "0.4.0-rc.7";
   var MODE_PROMPT_OPT_OUT_KEY = "modePromptOptOut";
   var BUTTON_ID = "pdf-blitzkrieg-generate";
   var STYLE_ID = "pdf-blitzkrieg-style";
@@ -10574,7 +10666,7 @@ ${JSON.stringify(l.fragments)}`;
         case "TRUSTED_SURFACE_UNAVAILABLE":
           return "\u5F53\u524D\u5165\u53E3\u6CA1\u6709\u53D7\u4FE1\u4EFB\u6805\u683C\u622A\u56FE\u9762\uFF0C\u4E0D\u80FD\u627F\u8BFA U_ref \u89C6\u89C9\u539F\u6837\uFF1A\u8BF7\u5728\u6269\u5C55/\u8C03\u8BD5\u534F\u8BAE\u5165\u53E3\u4F7F\u7528\uFF0C\u6216\u663E\u5F0F\u6539\u9009\u8BED\u4E49\u6A21\u5F0F";
         case "UNSUPPORTED_CONTRACT_VERSION":
-          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.6 \u53CA\u4EE5\u4E0A";
+          return "App \u53EA\u652F\u6301 Contract v4\uFF0C\u8BF7\u5347\u7EA7 App \u4E0E\u6CB9\u7334\u811A\u672C\u5230 v0.4.0-rc.7 \u53CA\u4EE5\u4E0A";
         default:
           return `\u751F\u6210\u5931\u8D25\uFF1A${code.slice(0, 90)}`;
       }
